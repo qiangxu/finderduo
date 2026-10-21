@@ -2,21 +2,10 @@ import FerryKit
 import Foundation
 import SwiftUI
 
-public enum SessionState: Equatable {
-    case disconnected
-    case connecting
-    case connected
-    case failed(String)
-}
-
 /// UI state for the single active SFTP session.
 @MainActor
 public final class SessionViewModel: ObservableObject {
-    public typealias Connector = @Sendable (
-        _ host: String, _ port: Int, _ username: String,
-        _ auth: AuthInput, _ validator: HostKeyValidating,
-        _ jumpHost: String?, _ jumpPort: Int
-    ) async throws -> SFTPSession
+    public typealias Connector = FerryApp.Connector
 
     @Published public private(set) var currentPath: String = "/"
     @Published public private(set) var entries: [RemoteEntry] = []
@@ -43,12 +32,7 @@ public final class SessionViewModel: ObservableObject {
         opener: FileOpening = WorkspaceFileOpener(),
         passwordProvider: @escaping @Sendable (UUID) -> String?,
         confirmHostKey: @escaping @Sendable (_ host: String, _ port: Int, _ fingerprint: String) async -> Bool,
-        connector: @escaping Connector = { host, port, user, auth, validator, jumpHost, jumpPort in
-            try await SFTPSession.connect(
-                host: host, port: port, username: user, auth: auth, validator: validator,
-                jumpHost: jumpHost, jumpPort: jumpPort
-            )
-        }
+        connector: @escaping Connector = defaultConnector
     ) {
         self.knownHosts = knownHosts
         self.cache = cache
@@ -137,7 +121,7 @@ public final class SessionViewModel: ObservableObject {
                 session = nil
                 await stale.disconnect()
             }
-            state = .failed(Self.describe(error))
+            state = .failed(describe(error))
         }
     }
 
@@ -161,7 +145,7 @@ public final class SessionViewModel: ObservableObject {
             entries = listed
         } catch {
             guard myGeneration == generation else { return }
-            reportNonFatal(Self.describe(error))
+            reportNonFatal(describe(error))
         }
     }
 
@@ -181,7 +165,7 @@ public final class SessionViewModel: ObservableObject {
         do {
             try await coordinator.open(entry)
         } catch {
-            reportNonFatal(Self.describe(error))
+            reportNonFatal(describe(error))
         }
     }
 
@@ -195,7 +179,7 @@ public final class SessionViewModel: ObservableObject {
             await navigate(to: currentPath)
         } catch {
             guard myGeneration == generation else { return }
-            reportNonFatal(Self.describe(error))
+            reportNonFatal(describe(error))
         }
     }
 
@@ -224,19 +208,5 @@ public final class SessionViewModel: ObservableObject {
         errorMessage = nil
         activeFavoriteID = nil
         state = .disconnected
-    }
-
-    static func describe(_ error: Error) -> String {
-        switch error as? SFTPError {
-        case .connectionFailed: return "Connection failed."
-        case .authenticationFailed: return "Authentication failed."
-        case .jumpConnectionFailed: return "Connection to the jump host failed."
-        case .jumpAuthenticationFailed: return "Authentication to the jump host failed."
-        case .hostKeyChanged(let fp): return "Host key changed (\(fp)). Possible man-in-the-middle."
-        case .hostKeyRejected: return "Host key rejected."
-        case .timeout: return "Connection timed out."
-        case .io(let message): return message
-        case nil: return String(describing: error)
-        }
     }
 }
