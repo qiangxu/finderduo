@@ -196,10 +196,25 @@ public actor SFTPSession {
 
                 let attributes = component.attributes
                 let isDirectory: Bool
+                let isSymlink: Bool
                 if let permissions = attributes.permissions {
                     isDirectory = (permissions & 0o170000) == 0o040000
+                    isSymlink = (permissions & 0o170000) == 0o120000
                 } else {
                     isDirectory = component.longname.hasPrefix("d")
+                    isSymlink = component.longname.hasPrefix("l")
+                }
+                let entryPath = RemotePath.join(path, filename)
+                var resolvedIsDirectory = isDirectory
+                if isSymlink {
+                    // SFTP stat follows the link; any failure (dangling link,
+                    // permissions) means we cannot treat it as a directory.
+                    if let target = try? await sftp.getAttributes(at: entryPath),
+                       let targetPermissions = target.permissions {
+                        resolvedIsDirectory = (targetPermissions & 0o170000) == 0o040000
+                    } else {
+                        resolvedIsDirectory = false
+                    }
                 }
                 let size = Int64(attributes.size ?? 0)
                 let modified = attributes.accessModificationTime?.modificationTime
@@ -207,10 +222,12 @@ public actor SFTPSession {
 
                 entries.append(RemoteEntry(
                     name: filename,
-                    path: RemotePath.join(path, filename),
+                    path: entryPath,
                     isDirectory: isDirectory,
                     size: size,
-                    modified: modified
+                    modified: modified,
+                    isSymlink: isSymlink,
+                    resolvedIsDirectory: resolvedIsDirectory
                 ))
             }
         }

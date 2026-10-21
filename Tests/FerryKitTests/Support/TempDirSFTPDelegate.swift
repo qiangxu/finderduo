@@ -50,6 +50,23 @@ struct TempDirSFTPDelegate: SFTPDelegate {
     }
 
     fileprivate func attributes(for url: URL) -> SFTPFileAttributes {
+        attributes(for: url, followingSymlinks: true)
+    }
+
+    /// `followingSymlinks: false` behaves like lstat: a symlink reports the
+    /// symlink type bits (0o120000). Directory listings use this form, while
+    /// stat (`fileAttributes(atPath:)`) follows the link.
+    fileprivate func attributes(for url: URL, followingSymlinks: Bool) -> SFTPFileAttributes {
+        if !followingSymlinks,
+           let type = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.type] as? FileAttributeType,
+           type == .typeSymbolicLink {
+            var attributes = SFTPFileAttributes()
+            attributes.size = 0
+            attributes.permissions = 0o120000 | 0o777
+            attributes.accessModificationTime = .init(
+                accessTime: Date(timeIntervalSince1970: 0), modificationTime: Date(timeIntervalSince1970: 0))
+            return attributes
+        }
         let fileManager = FileManager.default
         var isDirectory: ObjCBool = false
         let exists = fileManager.fileExists(atPath: url.path, isDirectory: &isDirectory)
@@ -196,7 +213,7 @@ private struct TempDirectoryHandle: SFTPDirectoryHandle {
                 SFTPPathComponent(
                     filename: entry.lastPathComponent,
                     longname: delegate.longname(for: entry, name: entry.lastPathComponent),
-                    attributes: delegate.attributes(for: entry)
+                    attributes: delegate.attributes(for: entry, followingSymlinks: false)
                 )
             }
 
