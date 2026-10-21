@@ -126,6 +126,7 @@ public final class BrowserCoordinator: ObservableObject {
     public func renameInFocused(_ path: String, to newName: String) async {
         let pane = focusedPane
         lastError = nil
+        let newName = newName.trimmingCharacters(in: .whitespaces)
         if let reason = Self.renameError(newName) {
             lastError = reason
             return

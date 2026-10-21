@@ -24,6 +24,7 @@ struct PaneView: View {
             table
         }
         .simultaneousGesture(TapGesture().onEnded { coordinator.focused = side })
+        .onChange(of: pane.selection) { _, _ in coordinator.focused = side }
         .confirmationDialog(
             "删除 \(pane.selection.count) 项？", isPresented: $confirmingDelete, titleVisibility: .visible
         ) {
