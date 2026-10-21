@@ -6,20 +6,49 @@ public enum PaneSide: Sendable, Equatable {
     case left, right
 }
 
+/// Bridges `TransferEngine`'s conflict callback to UI: `ask` suspends until the user picks.
+@MainActor
+public final class ConflictPrompter: ObservableObject {
+    @Published public private(set) var pendingPath: String?
+    private var continuation: CheckedContinuation<ConflictResolution, Never>?
+
+    nonisolated public init() {}
+
+    /// Pass as `TransferEngine(resolveConflict: { await prompter.ask($0) })`.
+    public func ask(_ destPath: String) async -> ConflictResolution {
+        // A second ask while one is pending (shouldn't happen, jobs are serial) skips.
+        if continuation != nil { return .skip }
+        return await withCheckedContinuation { c in
+            continuation = c
+            pendingPath = destPath
+        }
+    }
+
+    public func resolve(_ resolution: ConflictResolution) {
+        let c = continuation
+        continuation = nil
+        pendingPath = nil
+        c?.resume(returning: resolution)
+    }
+}
+
 /// Owns the two panes and the focus, and wires them to the pool, recents and transfer engine.
 @MainActor
 public final class BrowserCoordinator: ObservableObject {
     public let left: PaneViewModel
     public let right: PaneViewModel
     @Published public var focused: PaneSide = .left
-    @Published public private(set) var lastError: String?
+    @Published public var lastError: String?
 
     public let pool: ConnectionPool
     public let recents: RecentsStore
     public let transfer: TransferEngine
+    public let conflicts: ConflictPrompter
 
     public init(left: PaneViewModel, right: PaneViewModel, pool: ConnectionPool,
-                recents: RecentsStore, transfer: TransferEngine) {
+                recents: RecentsStore, transfer: TransferEngine,
+                conflicts: ConflictPrompter = ConflictPrompter()) {
+        self.conflicts = conflicts
         self.left = left
         self.right = right
         self.pool = pool
@@ -45,6 +74,7 @@ public final class BrowserCoordinator: ObservableObject {
         let sourceRef: SourceRef = from.map { pane($0).source } ?? .local
         let paths = items + externalURLs.map(\.path)
         guard !paths.isEmpty else { return }
+        lastError = nil
         do {
             // showHidden:true sources so recursive copies include dotfiles; same SourceRef yields
             // the same instance on both ends, enabling the rename fast path for moves.
@@ -54,7 +84,7 @@ public final class BrowserCoordinator: ObservableObject {
                 kind: move ? .move : .copy, items: paths, source: src, destination: dst,
                 destinationDir: target.currentPath))
         } catch {
-            lastError = String(describing: error)
+            lastError = describe(error)
         }
         await target.navigate(to: target.currentPath)
         if move, let from, from != to {
@@ -65,6 +95,7 @@ public final class BrowserCoordinator: ObservableObject {
 
     public func newFolderInFocused() async {
         let pane = focusedPane
+        lastError = nil
         do {
             let src = try await pool.transferSource(for: pane.source)
             let existing = Set(pane.entries.map(\.name))
@@ -73,7 +104,7 @@ public final class BrowserCoordinator: ObservableObject {
             while existing.contains(name) { name = "untitled folder \(n)"; n += 1 }
             try await transfer.makeDirectory(RemotePath.join(pane.currentPath, name), on: src)
         } catch {
-            lastError = String(describing: error)
+            lastError = describe(error)
         }
         await pane.navigate(to: pane.currentPath)
     }
@@ -82,23 +113,37 @@ public final class BrowserCoordinator: ObservableObject {
         let pane = focusedPane
         let paths = Array(pane.selection)
         guard !paths.isEmpty else { return }
+        lastError = nil
         do {
             let src = try await pool.transferSource(for: pane.source)
             try await transfer.delete(paths: paths, on: src)
         } catch {
-            lastError = String(describing: error)
+            lastError = describe(error)
         }
         await pane.navigate(to: pane.currentPath)
     }
 
     public func renameInFocused(_ path: String, to newName: String) async {
         let pane = focusedPane
+        lastError = nil
+        if let reason = Self.renameError(newName) {
+            lastError = reason
+            return
+        }
         do {
             let src = try await pool.transferSource(for: pane.source)
             try await transfer.rename(path, to: RemotePath.join(RemotePath.parent(path), newName), on: src)
         } catch {
-            lastError = String(describing: error)
+            lastError = describe(error)
         }
         await pane.navigate(to: pane.currentPath)
+    }
+
+    /// A rename must stay in place: reject empty names, separators and `..`. Returns nil when valid.
+    public static func renameError(_ name: String) -> String? {
+        let trimmed = name.trimmingCharacters(in: .whitespaces)
+        if trimmed.isEmpty { return "名称不能为空。" }
+        if trimmed.contains("/") || trimmed.contains("..") { return "名称不能包含 / 或 ..。" }
+        return nil
     }
 }
