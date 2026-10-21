@@ -289,6 +289,28 @@ import Testing
         #expect(!exists(root + "/foo"))                           // source moved away
     }
 
+    @Test func sameSourceMoveOntoItselfIsNoOp() async throws {
+        // Moving an item into the directory it already lives in: target == source.
+        // Must be a no-op, never copy-over-self-then-delete (total loss on SFTP).
+        let shared = SharedLocalSource()
+        let root = try makeTempDir()
+        let fm = FileManager.default
+        try write("keep-me", to: root + "/file.txt")
+        try fm.createDirectory(atPath: root + "/dir", withIntermediateDirectories: false)
+        try write("child", to: root + "/dir/c.txt")
+
+        // Resolver would say .replace if it were ever consulted — it must not be.
+        let engine = TransferEngine { _ in .replace }
+
+        try await engine.run(TransferRequest(
+            kind: .move, items: [root + "/file.txt", root + "/dir"],
+            source: shared, destination: shared,
+            destinationDir: root))  // its own current parent
+
+        #expect(try read(root + "/file.txt") == "keep-me")   // file intact
+        #expect(try read(root + "/dir/c.txt") == "child")     // dir + child intact
+    }
+
     // MARK: - delete / makeDirectory / rename
 
     @Test func deleteRemovesMultiplePaths() async throws {

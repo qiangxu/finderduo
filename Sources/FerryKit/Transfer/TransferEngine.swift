@@ -112,6 +112,11 @@ public actor TransferEngine {
         _ item: String, named name: String, to destPath: String,
         inDir destDir: String, on source: FileSource
     ) async throws {
+        // Moving an item into the directory it already lives in: the target IS
+        // the source. A no-op — anything else would copy the item over itself
+        // and then delete it (on SFTP, with no Trash, that is total loss).
+        if Self.samePath(item, destPath) { return }
+
         let existing = try await source.list(destDir)
         guard existing.contains(where: { $0.name == name }) else {
             try await source.rename(item, to: destPath)
@@ -284,7 +289,10 @@ public actor TransferEngine {
         do {
             try await destSource.rename(tempPath, to: destPath)
         } catch {
-            try? await destSource.remove(tempPath, isDirectory: false)
+            // The old destination may already be gone (removed just above). Do
+            // NOT delete the temp — it holds the fully-copied new content and
+            // is now the user's only complete copy. Keep it and surface the
+            // error rather than leaving them with neither file.
             throw error
         }
     }
@@ -316,6 +324,16 @@ public actor TransferEngine {
 
     private static func join(_ dir: String, _ name: String) -> String {
         dir == "/" ? "/" + name : dir + "/" + name
+    }
+
+    /// Whether two paths name the same location, ignoring a trailing slash.
+    private static func samePath(_ a: String, _ b: String) -> Bool {
+        func norm(_ p: String) -> String {
+            var s = p
+            while s.count > 1 && s.hasSuffix("/") { s.removeLast() }
+            return s
+        }
+        return norm(a) == norm(b)
     }
 
     /// Picks a name not in `existing`, macOS-style: `foo copy.txt`,
