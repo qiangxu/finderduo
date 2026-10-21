@@ -36,17 +36,84 @@ public actor TransferEngine {
     private static let maxDepth = 256
 
     private let resolveConflict: (String) async -> ConflictResolution
+    private let onProgress: (@Sendable (TransferProgress) -> Void)?
 
-    public init(resolveConflict: @escaping (String) async -> ConflictResolution) {
+    // Serial queue: every job awaits the previous one, so requests run one at
+    // a time, in enqueue order.
+    private var tail: Task<Void, Never>?
+    private var jobs: [UUID: Task<Void, Error>] = [:]
+
+    // Per-request state (valid only while a job runs; jobs are serial).
+    private var completedBytes = 0
+    private var totalBytes = 0
+    private var createdDirs: [(path: String, source: FileSource)] = []
+
+    public init(
+        resolveConflict: @escaping (String) async -> ConflictResolution,
+        onProgress: (@Sendable (TransferProgress) -> Void)? = nil
+    ) {
         self.resolveConflict = resolveConflict
+        self.onProgress = onProgress
+    }
+
+    // MARK: - Queue and cancellation
+
+    /// Queues `req` behind any earlier requests and returns immediately.
+    /// Requests run strictly one at a time, in the order they were enqueued.
+    public func enqueue(_ req: TransferRequest) -> TransferJob {
+        let prev = tail
+        let id = UUID()
+        let job = Task<Void, Error> {
+            await prev?.value
+            defer { Task { await self.jobFinished(id) } }
+            try Task.checkCancellation()
+            try await self.perform(req)
+        }
+        jobs[id] = job
+        tail = Task { _ = await job.result }
+        return TransferJob(task: job)
+    }
+
+    private func jobFinished(_ id: UUID) {
+        jobs[id] = nil
+    }
+
+    /// Cancels the in-flight request and every request still queued. The
+    /// in-flight copy stops at its next chunk boundary, removes the partial
+    /// temp file it was writing (a pre-existing destination file is never
+    /// touched), and removes directories it created that are still empty.
+    public func cancel() {
+        for job in jobs.values { job.cancel() }
     }
 
     // MARK: - Public operations
 
+    /// Runs `req` through the serial queue and waits for it to finish.
     public func run(_ req: TransferRequest) async throws {
+        try await enqueue(req).wait()
+    }
+
+    private func perform(_ req: TransferRequest) async throws {
+        completedBytes = 0
+        totalBytes = 0
+        createdDirs = []
+        do {
+            totalBytes = try await scanTotal(req)
+            try await execute(req)
+        } catch {
+            if Task.isCancelled {
+                await cleanUpCreatedDirectories()
+            }
+            throw error
+        }
+        report(currentItem: req.items.last ?? "")
+    }
+
+    private func execute(_ req: TransferRequest) async throws {
         let sameSource = Self.isSameSource(req.source, req.destination)
 
         for item in req.items {
+            try Task.checkCancellation()
             let name = Self.baseName(item)
             let destPath = Self.join(req.destinationDir, name)
 
@@ -84,6 +151,62 @@ public actor TransferEngine {
                 }
             }
         }
+    }
+
+    // MARK: - Progress
+
+    private func report(currentItem: String) {
+        if completedBytes > totalBytes { totalBytes = completedBytes }
+        onProgress?(TransferProgress(
+            completedBytes: completedBytes, totalBytes: totalBytes, currentItem: currentItem))
+    }
+
+    /// Sums the bytes `execute` will move, so progress has a denominator up
+    /// front. Items handled by a bare rename (or a same-path no-op) move no
+    /// bytes and count as zero.
+    private func scanTotal(_ req: TransferRequest) async throws -> Int {
+        let sameSource = Self.isSameSource(req.source, req.destination)
+        var total = 0
+        for item in req.items {
+            if req.kind == .move && sameSource {
+                let name = Self.baseName(item)
+                if Self.samePath(item, Self.join(req.destinationDir, name)) { continue }
+                let existing = try await req.source.list(req.destinationDir)
+                if !existing.contains(where: { $0.name == name }) { continue }
+            }
+            total += try await scanSize(item, on: req.source, depth: 0)
+        }
+        return total
+    }
+
+    private func scanSize(_ path: String, on source: FileSource, depth: Int) async throws -> Int {
+        guard depth <= Self.maxDepth else { throw TransferError.maxDepthExceeded(path) }
+        try Task.checkCancellation()
+        if !(try await isDirectory(path, on: source)) {
+            return Int(try await source.fileSize(path))
+        }
+        var total = 0
+        for entry in try await source.list(path) {
+            if entry.isSymlink && entry.resolvedIsDirectory { continue }
+            if entry.resolvedIsDirectory {
+                total += try await scanSize(entry.path, on: source, depth: depth + 1)
+            } else if entry.isSymlink {
+                total += Int(try await source.fileSize(entry.path))
+            } else {
+                total += Int(entry.size)
+            }
+        }
+        return total
+    }
+
+    /// After a cancel, removes directories this request created, deepest
+    /// first, with the non-recursive `removeEmptyDirectory`: one that already
+    /// holds copied files simply fails to go and is kept.
+    private func cleanUpCreatedDirectories() async {
+        for dir in createdDirs.reversed() {
+            try? await dir.source.removeEmptyDirectory(dir.path)
+        }
+        createdDirs = []
     }
 
     public func delete(paths: [String], on src: FileSource) async throws {
@@ -201,6 +324,7 @@ public actor TransferEngine {
             throw TransferError.directoryOverFileConflict(path)
         }
         try await source.makeDirectory(path)
+        createdDirs.append((path, source))
     }
 
     // MARK: - Leaf-file copy (collision handling)
@@ -225,6 +349,9 @@ public actor TransferEngine {
         let destPath = Self.join(destDir, name)
         switch await resolveConflict(destPath) {
         case .skip:
+            // Nothing is copied, but the file was counted in the total.
+            completedBytes += Int(try await srcSource.fileSize(srcPath))
+            report(currentItem: srcPath)
             return false  // leave the target as-is; nothing copied
         case .replace:
             try await streamCopyAtomic(
@@ -266,14 +393,21 @@ public actor TransferEngine {
 
         do {
             var offset: UInt64 = 0
+            report(currentItem: srcPath)
             while true {
+                try Task.checkCancellation()
                 let chunk = try await reader.read(offset: offset, length: Self.chunkSize)
                 if chunk.isEmpty { break }  // EOF
                 try await writer.write(chunk, at: offset)
                 offset += UInt64(chunk.count)
+                completedBytes += chunk.count
+                report(currentItem: srcPath)
             }
             try await writer.close()
             try await reader.close()
+            // Last chance to abort: the swap below is not interruptible, and
+            // an abort here still drops the temp via the handler.
+            try Task.checkCancellation()
         } catch {
             try? await writer.close()
             try? await reader.close()

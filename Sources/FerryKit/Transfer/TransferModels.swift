@@ -54,3 +54,31 @@ public enum TransferError: Error, Equatable {
     /// pathological nesting / symlink loops).
     case maxDepthExceeded(String)
 }
+
+/// A snapshot of a running transfer request. `completedBytes` never decreases
+/// and equals `totalBytes` when the request finishes successfully.
+public struct TransferProgress: Sendable, Equatable {
+    public var completedBytes: Int
+    public var totalBytes: Int
+    /// The source path of the file currently being copied.
+    public var currentItem: String
+
+    public init(completedBytes: Int, totalBytes: Int, currentItem: String) {
+        self.completedBytes = completedBytes
+        self.totalBytes = totalBytes
+        self.currentItem = currentItem
+    }
+}
+
+/// Handle to a request queued on a `TransferEngine`.
+public struct TransferJob: Sendable {
+    let task: Task<Void, Error>
+
+    init(task: Task<Void, Error>) { self.task = task }
+
+    /// Suspends until this job has finished; rethrows its error (a cancelled
+    /// job throws `CancellationError`).
+    public func wait() async throws {
+        try await task.value
+    }
+}
