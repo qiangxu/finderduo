@@ -25,6 +25,11 @@ public protocol FileSource: Sendable {
     func makeDirectory(_ path: String) async throws
     /// Removes a file or directory (recursive). Local sources move to Trash.
     func remove(_ path: String, isDirectory: Bool) async throws
+    /// Removes a directory *only if it is empty*, non-recursively. Fails
+    /// (throwing) when the directory still has entries, so a caller can rely on
+    /// a failure here to mean the remaining contents were preserved, never
+    /// destroyed. Unlike `remove`, this never recurses and never deletes files.
+    func removeEmptyDirectory(_ path: String) async throws
     func rename(_ from: String, to: String) async throws
     func fileSize(_ path: String) async throws -> Int64
     /// Opens an existing file for reading.

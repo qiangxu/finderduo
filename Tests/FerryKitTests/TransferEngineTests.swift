@@ -204,6 +204,91 @@ import Testing
         #expect(spy.removeCount == 0)     // rename IS the move; nothing deleted after
     }
 
+    @Test func directoryMovePreservesChildTheCopySkipped() async throws {
+        // A move must never delete more than it copied. The source is listed
+        // with hidden files filtered out, so `.secret` is never copied; the
+        // move must leave it where it is, not blanket-remove the whole tree.
+        let srcDir = try makeTempDir()
+        let dstDir = try makeTempDir()
+        let fm = FileManager.default
+        try fm.createDirectory(atPath: srcDir + "/foo", withIntermediateDirectories: false)
+        try write("visible", to: srcDir + "/foo/visible.txt")
+        try write("secret", to: srcDir + "/foo/.secret")
+
+        try await engine().run(TransferRequest(
+            kind: .move, items: [srcDir + "/foo"],
+            source: LocalFileSource(showHidden: false), destination: LocalFileSource(),
+            destinationDir: dstDir))
+
+        // The copied child moved; the un-copied child SURVIVES at the source.
+        #expect(try read(dstDir + "/foo/visible.txt") == "visible")
+        #expect(!exists(srcDir + "/foo/visible.txt"))
+        #expect(try read(srcDir + "/foo/.secret") == "secret")  // not destroyed
+        #expect(exists(srcDir + "/foo"))                        // dir preserved (rmdir failed)
+    }
+
+    @Test func replaceCopyThrowingPartwayLeavesOriginalIntact() async throws {
+        let srcDir = try makeTempDir()
+        let dstDir = try makeTempDir()
+        // New content needs a 2nd write chunk, which the destination fails.
+        try Data((0..<200_000).map { UInt8($0 % 251) })
+            .write(to: URL(fileURLWithPath: srcDir + "/a.txt"))
+        try write("ORIGINAL", to: dstDir + "/a.txt")
+
+        let failingDest = FailOnSecondWriteSource(backing: dstDir)
+
+        await #expect(throws: (any Error).self) {
+            try await self.engine(.replace).run(TransferRequest(
+                kind: .copy, items: [srcDir + "/a.txt"],
+                source: LocalFileSource(), destination: failingDest,
+                destinationDir: dstDir))
+        }
+
+        // The replace streamed to a temp and failed before any swap, so the
+        // pre-existing destination file is untouched.
+        #expect(try read(dstDir + "/a.txt") == "ORIGINAL")
+    }
+
+    @Test func symlinkDirectoryCycleTerminates() async throws {
+        let srcDir = try makeTempDir()
+        let dstDir = try makeTempDir()
+        let fm = FileManager.default
+        try fm.createDirectory(atPath: srcDir + "/A", withIntermediateDirectories: false)
+        try write("hi", to: srcDir + "/A/real.txt")
+        // A/loop -> A : a directory symlink pointing at its own parent.
+        try fm.createSymbolicLink(atPath: srcDir + "/A/loop", withDestinationPath: srcDir + "/A")
+
+        // Must terminate (not recurse forever); regular contents still copied.
+        try await engine().run(TransferRequest(
+            kind: .copy, items: [srcDir + "/A"],
+            source: LocalFileSource(), destination: LocalFileSource(),
+            destinationDir: dstDir))
+
+        #expect(try read(dstDir + "/A/real.txt") == "hi")
+        #expect(!exists(dstDir + "/A/loop"))  // symlinked dir skipped, not followed
+    }
+
+    @Test func sameSourceMoveIntoExistingDirMerges() async throws {
+        // Same-source move whose destination dir already exists must MERGE, not
+        // fail on a bare rename.
+        let shared = SharedLocalSource()
+        let root = try makeTempDir()
+        let fm = FileManager.default
+        try fm.createDirectory(atPath: root + "/foo", withIntermediateDirectories: false)
+        try write("src-a", to: root + "/foo/a.txt")
+        try fm.createDirectory(atPath: root + "/dest/foo", withIntermediateDirectories: true)
+        try write("keep", to: root + "/dest/foo/keep.txt")
+
+        try await engine().run(TransferRequest(
+            kind: .move, items: [root + "/foo"],
+            source: shared, destination: shared,   // same instance => same source
+            destinationDir: root + "/dest"))
+
+        #expect(try read(root + "/dest/foo/keep.txt") == "keep")  // pre-existing survives
+        #expect(try read(root + "/dest/foo/a.txt") == "src-a")    // merged in
+        #expect(!exists(root + "/foo"))                           // source moved away
+    }
+
     // MARK: - delete / makeDirectory / rename
 
     @Test func deleteRemovesMultiplePaths() async throws {
@@ -262,6 +347,9 @@ private final class FailOnSecondWriteSource: FileSource, @unchecked Sendable {
     func remove(_ path: String, isDirectory: Bool) async throws {
         try await backing.remove(path, isDirectory: isDirectory)
     }
+    func removeEmptyDirectory(_ path: String) async throws {
+        try await backing.removeEmptyDirectory(path)
+    }
     func rename(_ from: String, to: String) async throws { try await backing.rename(from, to: to) }
     func fileSize(_ path: String) async throws -> Int64 { try await backing.fileSize(path) }
     func openRead(_ path: String) async throws -> FileReadHandle { try await backing.openRead(path) }
@@ -312,6 +400,9 @@ private final class RenameSpy: FileSource, @unchecked Sendable {
     func remove(_ path: String, isDirectory: Bool) async throws {
         withLock { _removeCount += 1 }
     }
+    func removeEmptyDirectory(_ path: String) async throws {
+        withLock { _removeCount += 1 }
+    }
     func rename(_ from: String, to: String) async throws {
         withLock { _renameCalls.append(Call(from: from, to: to)) }
     }
@@ -330,4 +421,25 @@ private final class RenameSpy: FileSource, @unchecked Sendable {
         func write(_ data: Data, at offset: UInt64) async throws {}
         func close() async throws {}
     }
+}
+
+/// A reference-type `FileSource` over the local file system, used as BOTH source
+/// and destination so the engine recognises one identical instance (same
+/// source) — `LocalFileSource` is a struct and never would.
+private final class SharedLocalSource: FileSource, @unchecked Sendable {
+    private let backing = LocalFileSource()
+
+    func list(_ path: String) async throws -> [RemoteEntry] { try await backing.list(path) }
+    func homeDirectory() async throws -> String { try await backing.homeDirectory() }
+    func makeDirectory(_ path: String) async throws { try await backing.makeDirectory(path) }
+    func remove(_ path: String, isDirectory: Bool) async throws {
+        try await backing.remove(path, isDirectory: isDirectory)
+    }
+    func removeEmptyDirectory(_ path: String) async throws {
+        try await backing.removeEmptyDirectory(path)
+    }
+    func rename(_ from: String, to: String) async throws { try await backing.rename(from, to: to) }
+    func fileSize(_ path: String) async throws -> Int64 { try await backing.fileSize(path) }
+    func openRead(_ path: String) async throws -> FileReadHandle { try await backing.openRead(path) }
+    func openWrite(_ path: String) async throws -> FileWriteHandle { try await backing.openWrite(path) }
 }

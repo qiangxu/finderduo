@@ -12,16 +12,28 @@ import Foundation
 ///   target file as-is, `.replace` overwrites just that file, `.keepBoth`
 ///   writes under a non-colliding name. Only leaf files prompt; directories
 ///   merge.
-/// - `move` copies the whole item first and deletes the source **only after**
-///   the copy fully succeeds. If any part of the copy throws, nothing is
-///   deleted and the source stays intact. A move whose source and destination
-///   are the *same* `FileSource` is a `rename` (no byte copy, no delete).
+/// - A directory **move** deletes the source one child at a time, and only
+///   *after* that child has been copied (copy-set == delete-set). The emptied
+///   source directory is then removed with a non-recursive `removeEmptyDirectory`,
+///   so a child the copy step did not visit (e.g. a listing-filtered dotfile)
+///   is never destroyed — the `rmdir` simply fails and the directory survives.
+/// - A leaf **move** deletes the source only after its copy fully succeeds. If
+///   any part of a copy throws, nothing is deleted and the source stays intact.
+/// - A move whose source and destination are the *same* `FileSource` is a
+///   `rename` when the destination name is free; when the destination already
+///   exists it falls back to the merge/conflict path (so a same-source move
+///   into an existing same-name directory still merges).
 ///
-/// Byte copies are streamed chunk-by-chunk; a whole file is never read into
-/// memory.
+/// Byte copies are streamed chunk-by-chunk to a temp sibling and atomically
+/// swapped into place, so a mid-copy failure never damages a pre-existing
+/// destination file. A whole file is never read into memory.
 public actor TransferEngine {
     /// Chunk size for streaming copies (64 KiB).
     private static let chunkSize = 64 * 1024
+    /// Hard cap on directory-recursion depth; a backstop against pathological
+    /// nesting. Symlinked directories are not followed (see `transferDirectory`),
+    /// so symlink cycles terminate well before this.
+    private static let maxDepth = 256
 
     private let resolveConflict: (String) async -> ConflictResolution
 
@@ -38,29 +50,38 @@ public actor TransferEngine {
             let name = Self.baseName(item)
             let destPath = Self.join(req.destinationDir, name)
 
-            // Same-source move is a pure rename: no byte copy, no delete-after.
-            if req.kind == .move && sameSource {
-                try await req.destination.rename(item, to: destPath)
-                continue
-            }
+            switch req.kind {
+            case .copy:
+                if try await isDirectory(item, on: req.source) {
+                    try await transferDirectory(
+                        from: item, on: req.source, to: destPath, on: req.destination,
+                        deletingSource: false, depth: 0)
+                } else {
+                    _ = try await copyLeafFile(
+                        name: name, from: item, on: req.source,
+                        intoDir: req.destinationDir, on: req.destination)
+                }
 
-            let itemIsDir = try await isDirectory(item, on: req.source)
+            case .move where sameSource:
+                try await moveSameSource(
+                    item, named: name, to: destPath,
+                    inDir: req.destinationDir, on: req.source)
 
-            // Copy the whole item first. If this throws, we fall out of the
-            // loop before any source removal below — source stays intact.
-            if itemIsDir {
-                try await copyDirectory(
-                    from: item, on: req.source,
-                    to: destPath, on: req.destination)
-            } else {
-                try await copyLeafFile(
-                    name: name, from: item, on: req.source,
-                    intoDir: req.destinationDir, on: req.destination)
-            }
-
-            // Move: delete the source ONLY after the copy above fully succeeded.
-            if req.kind == .move {
-                try await req.source.remove(item, isDirectory: itemIsDir)
+            case .move:
+                if try await isDirectory(item, on: req.source) {
+                    // Deletes each copied child, then rmdirs the empty source.
+                    try await transferDirectory(
+                        from: item, on: req.source, to: destPath, on: req.destination,
+                        deletingSource: true, depth: 0)
+                } else {
+                    let copied = try await copyLeafFile(
+                        name: name, from: item, on: req.source,
+                        intoDir: req.destinationDir, on: req.destination)
+                    // Delete the source only after the copy fully succeeded.
+                    if copied {
+                        try await req.source.remove(item, isDirectory: false)
+                    }
+                }
             }
         }
     }
@@ -80,28 +101,84 @@ public actor TransferEngine {
         try await source.rename(from, to: to)
     }
 
-    // MARK: - Directory copy (recursive merge)
+    // MARK: - Same-source move
 
-    private func copyDirectory(
-        from srcPath: String, on srcSource: FileSource,
-        to destPath: String, on destSource: FileSource
+    /// A same-source move: a bare `rename` when the destination name is free,
+    /// otherwise the merge/conflict path (copy-then-delete). This keeps
+    /// "move into an existing same-name directory = recursive merge" true even
+    /// when source and destination are the same file source, where a bare
+    /// `rename` onto an existing name would fail.
+    private func moveSameSource(
+        _ item: String, named name: String, to destPath: String,
+        inDir destDir: String, on source: FileSource
     ) async throws {
-        // Create the target dir if absent; merge into it if it already exists.
-        // Never delete an existing target directory.
+        let existing = try await source.list(destDir)
+        guard existing.contains(where: { $0.name == name }) else {
+            try await source.rename(item, to: destPath)
+            return
+        }
+        if try await isDirectory(item, on: source) {
+            try await transferDirectory(
+                from: item, on: source, to: destPath, on: source,
+                deletingSource: true, depth: 0)
+        } else {
+            let copied = try await copyLeafFile(
+                name: name, from: item, on: source, intoDir: destDir, on: source)
+            if copied {
+                try await source.remove(item, isDirectory: false)
+            }
+        }
+    }
+
+    // MARK: - Directory transfer (recursive merge; optional per-child delete)
+
+    /// Copies a directory into `destPath`, merging into it if it already exists
+    /// (never deleting the existing target directory). When `deletingSource` is
+    /// true (a move) each child is deleted from the source immediately after it
+    /// is copied, and the emptied source directory is then removed with a
+    /// non-recursive `removeEmptyDirectory` — which fails (and so preserves the
+    /// directory) if any un-copied child remains.
+    private func transferDirectory(
+        from srcPath: String, on srcSource: FileSource,
+        to destPath: String, on destSource: FileSource,
+        deletingSource: Bool, depth: Int
+    ) async throws {
+        guard depth <= Self.maxDepth else {
+            throw TransferError.maxDepthExceeded(srcPath)
+        }
+
         try await ensureDirectory(destPath, on: destSource)
 
         let entries = try await srcSource.list(srcPath)
         for entry in entries {
+            // Never follow a symbolic link that resolves to a directory: doing
+            // so would copy the link target's contents and, for a link that
+            // points at an ancestor, recurse forever. Skipping it also means a
+            // move leaves it in place (not deleted), which the final rmdir then
+            // preserves.
+            if entry.isSymlink && entry.resolvedIsDirectory { continue }
+
             let childDest = Self.join(destPath, entry.name)
             if entry.resolvedIsDirectory {
-                try await copyDirectory(
-                    from: entry.path, on: srcSource,
-                    to: childDest, on: destSource)
+                try await transferDirectory(
+                    from: entry.path, on: srcSource, to: childDest, on: destSource,
+                    deletingSource: deletingSource, depth: depth + 1)
             } else {
-                try await copyLeafFile(
+                let copied = try await copyLeafFile(
                     name: entry.name, from: entry.path, on: srcSource,
                     intoDir: destPath, on: destSource)
+                if deletingSource && copied {
+                    try await srcSource.remove(entry.path, isDirectory: false)
+                }
             }
+        }
+
+        if deletingSource {
+            // Non-recursive: removes the source dir only if now empty. If an
+            // un-copied (e.g. filtered) child remains, this fails and the
+            // directory — with that child — survives. Failure is not fatal to
+            // the move of the children that did succeed.
+            try? await srcSource.removeEmptyDirectory(srcPath)
         }
     }
 
@@ -111,7 +188,7 @@ public actor TransferEngine {
     private func ensureDirectory(_ path: String, on source: FileSource) async throws {
         let parent = Self.parentDir(path)
         let name = Self.baseName(path)
-        let existing = (try? await source.list(parent)) ?? []
+        let existing = try await source.list(parent)
         if let match = existing.first(where: { $0.name == name }) {
             if match.resolvedIsDirectory {
                 return  // merge into existing directory
@@ -123,69 +200,93 @@ public actor TransferEngine {
 
     // MARK: - Leaf-file copy (collision handling)
 
+    /// Copies one leaf file into `destDir`, resolving a name collision via
+    /// `resolveConflict`. Returns whether bytes were actually written (false
+    /// only for `.skip`), so a move knows whether it may delete the source.
+    @discardableResult
     private func copyLeafFile(
         name: String, from srcPath: String, on srcSource: FileSource,
         intoDir destDir: String, on destSource: FileSource
-    ) async throws {
-        let existing = (try? await destSource.list(destDir)) ?? []
-        let existingNames = Set(existing.map(\.name))
-
-        guard existingNames.contains(name) else {
+    ) async throws -> Bool {
+        let existing = try await destSource.list(destDir)
+        guard let match = existing.first(where: { $0.name == name }) else {
             // No collision: copy straight in.
-            try await copyFileBytes(
-                from: srcPath, on: srcSource,
-                to: Self.join(destDir, name), on: destSource)
-            return
+            try await streamCopyAtomic(
+                from: srcPath, on: srcSource, to: Self.join(destDir, name),
+                replacing: nil, on: destSource)
+            return true
         }
 
         let destPath = Self.join(destDir, name)
         switch await resolveConflict(destPath) {
         case .skip:
-            return  // leave the target as-is
+            return false  // leave the target as-is; nothing copied
         case .replace:
-            // openWrite create+truncates, so this overwrites just this file.
-            try await copyFileBytes(
-                from: srcPath, on: srcSource, to: destPath, on: destSource)
+            try await streamCopyAtomic(
+                from: srcPath, on: srcSource, to: destPath,
+                replacing: match.resolvedIsDirectory, on: destSource)
+            return true
         case .keepBoth:
-            let unique = Self.nonCollidingName(name, existing: existingNames)
-            try await copyFileBytes(
-                from: srcPath, on: srcSource,
-                to: Self.join(destDir, unique), on: destSource)
+            let unique = Self.nonCollidingName(name, existing: Set(existing.map(\.name)))
+            try await streamCopyAtomic(
+                from: srcPath, on: srcSource, to: Self.join(destDir, unique),
+                replacing: nil, on: destSource)
+            return true
         }
     }
 
-    /// Streams the bytes of one file through chunked read/write handles. On any
-    /// failure both handles are closed and the error is rethrown, so callers
-    /// (notably `move`) can rely on throwing to mean "copy did not succeed".
-    private func copyFileBytes(
+    /// Streams one file's bytes to a temp sibling, then atomically swaps it onto
+    /// `destPath`. Because the destination file is only touched *after* the full
+    /// stream and `close()` succeed, a mid-copy failure leaves any pre-existing
+    /// destination file intact; the partial temp is cleaned up.
+    ///
+    /// - Parameter replacing: `nil` when `destPath` must not already exist;
+    ///   otherwise whether the existing entry being replaced is a directory.
+    private func streamCopyAtomic(
         from srcPath: String, on srcSource: FileSource,
-        to destPath: String, on destSource: FileSource
+        to destPath: String, replacing existingIsDir: Bool?,
+        on destSource: FileSource
     ) async throws {
+        let destDir = Self.parentDir(destPath)
+        let tempPath = Self.join(destDir, ".ferry-tmp." + UUID().uuidString)
+
         let reader = try await srcSource.openRead(srcPath)
         let writer: FileWriteHandle
         do {
-            writer = try await destSource.openWrite(destPath)
+            writer = try await destSource.openWrite(tempPath)
         } catch {
             try? await reader.close()
             throw error
         }
 
-        var offset: UInt64 = 0
         do {
+            var offset: UInt64 = 0
             while true {
                 let chunk = try await reader.read(offset: offset, length: Self.chunkSize)
                 if chunk.isEmpty { break }  // EOF
                 try await writer.write(chunk, at: offset)
                 offset += UInt64(chunk.count)
             }
+            try await writer.close()
+            try await reader.close()
         } catch {
-            try? await reader.close()
             try? await writer.close()
+            try? await reader.close()
+            try? await destSource.remove(tempPath, isDirectory: false)  // drop partial temp
             throw error
         }
 
-        try await writer.close()
-        try await reader.close()
+        // Swap in. The source is fully copied by now, so removing the old
+        // destination (local sources move it to Trash) is safe.
+        if let existingIsDir {
+            try await destSource.remove(destPath, isDirectory: existingIsDir)
+        }
+        do {
+            try await destSource.rename(tempPath, to: destPath)
+        } catch {
+            try? await destSource.remove(tempPath, isDirectory: false)
+            throw error
+        }
     }
 
     // MARK: - Stat
@@ -238,10 +339,14 @@ public actor TransferEngine {
         return result
     }
 
-    /// Two `FileSource`s are the "same source" when they are the identical
-    /// reference. Boxing a value type (e.g. two `LocalFileSource`s) yields
-    /// distinct boxes, so those are correctly treated as separate sources and
-    /// moved by copy-then-delete, which is always safe.
+    /// Two `FileSource`s are the "same source" only when they are the identical
+    /// reference. Reference-type sources (e.g. one `SFTPSession` passed as both
+    /// endpoints) compare equal and take the `rename` fast path. `LocalFileSource`
+    /// is a value type, so boxing it yields a fresh object every time and this is
+    /// always false — two local sources are treated as separate and moved by
+    /// copy-then-delete-to-Trash, which is always safe. (A real "same local
+    /// filesystem" fast path would need an explicit identity on `FileSource`,
+    /// which is out of scope for this task.)
     private static func isSameSource(_ a: FileSource, _ b: FileSource) -> Bool {
         (a as AnyObject) === (b as AnyObject)
     }

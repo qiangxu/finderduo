@@ -273,6 +273,18 @@ public actor SFTPSession: FileSource {
         }
     }
 
+    /// Non-recursive `rmdir`: fails if the directory is not empty, so a failure
+    /// preserves the remaining contents rather than destroying them.
+    public func removeEmptyDirectory(_ path: String) async throws {
+        do {
+            try await sftp.rmdir(at: path)
+        } catch let error as SFTPError {
+            throw error
+        } catch {
+            throw SFTPError.io("rmdir failed: \(error)")
+        }
+    }
+
     private func removeTree(_ path: String) async throws {
         for entry in try await list(path) {
             if entry.isDirectory {

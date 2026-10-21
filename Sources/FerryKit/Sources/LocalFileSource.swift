@@ -52,6 +52,14 @@ public struct LocalFileSource: FileSource {
         try FileManager.default.trashItem(at: URL(fileURLWithPath: path), resultingItemURL: nil)
     }
 
+    public func removeEmptyDirectory(_ path: String) async throws {
+        // POSIX rmdir fails with ENOTEMPTY if the directory still has entries,
+        // which is exactly the non-destructive guarantee we need.
+        if rmdir(path) != 0 {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+    }
+
     public func rename(_ from: String, to: String) async throws {
         try FileManager.default.moveItem(atPath: from, toPath: to)
     }

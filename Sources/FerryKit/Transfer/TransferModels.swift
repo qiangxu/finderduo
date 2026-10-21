@@ -50,4 +50,7 @@ public enum TransferError: Error, Equatable {
     /// *file* with the directory's name. Merging a directory into a file would
     /// lose data, so the engine stops instead.
     case directoryOverFileConflict(String)
+    /// Directory recursion exceeded the safety depth cap (a backstop against
+    /// pathological nesting / symlink loops).
+    case maxDepthExceeded(String)
 }
