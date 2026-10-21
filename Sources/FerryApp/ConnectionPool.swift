@@ -12,6 +12,7 @@ public final class ConnectionPool {
     private let connector: Connector
 
     private let localSource = LocalFileSource()
+    private let transferLocalSource = LocalFileSource(showHidden: true)
     private var sessions: [UUID: SFTPSession] = [:]
     private var inflight: [UUID: Task<SFTPSession, Error>] = [:]
 
@@ -35,6 +36,16 @@ public final class ConnectionPool {
             return localSource
         case .favorite(let id):
             return try await session(for: id)
+        }
+    }
+
+    /// The source to use for transfer bytes. Local gets one shared `showHidden: true` instance so
+    /// recursive copies include dotfiles; remote sessions have no hidden filter and are the same
+    /// cached instance as `source(for:)`. Shared instances keep same-source moves on the rename path.
+    public func transferSource(for ref: SourceRef) async throws -> FileSource {
+        switch ref {
+        case .local: return transferLocalSource
+        case .favorite: return try await source(for: ref)
         }
     }
 
