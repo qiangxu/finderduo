@@ -3,25 +3,38 @@ import SwiftUI
 
 struct RootView: View {
     @ObservedObject var model: AppModel
-    @ObservedObject var session: SessionViewModel
+    @ObservedObject var coordinator: BrowserCoordinator
     @ObservedObject var prompter: HostKeyPrompter
+    @Environment(\.scenePhase) private var scenePhase
     @State private var showConnect = false
     @State private var editing: Favorite?
 
     init(model: AppModel) {
         self.model = model
-        self.session = model.session
+        self.coordinator = model.coordinator
         self.prompter = model.prompter
     }
 
     var body: some View {
         NavigationSplitView {
-            FavoritesSidebar(model: model, showConnect: $showConnect, editing: $editing)
-                .navigationSplitViewColumnWidth(min: 200, ideal: 240)
+            RecentsSidebar(model: model, coordinator: coordinator, finder: model.finder,
+                           showConnect: $showConnect, editing: $editing)
+                .navigationSplitViewColumnWidth(min: 220, ideal: 260)
         } detail: {
-            detail
+            DualPaneView(coordinator: coordinator)
         }
-        .frame(minWidth: 800, minHeight: 500)
+        .frame(minWidth: 900, minHeight: 560)
+        .task { await model.landDefaultPanes() }
+        // Poll Finder's front window while the app is active; stop when permission is denied
+        // (finder.available flips to false) or the app leaves the foreground.
+        .task(id: scenePhase) {
+            guard scenePhase == .active else { return }
+            while !Task.isCancelled && model.finder.available {
+                await model.finder.poll()
+                if !model.finder.available { break }
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+            }
+        }
         .sheet(isPresented: $showConnect) {
             ConnectView(model: model, initial: editing) { showConnect = false }
         }
@@ -44,43 +57,7 @@ struct RootView: View {
         }
     }
 
-    @ViewBuilder private var detail: some View {
-        switch session.state {
-        case .disconnected:
-            placeholder("Pick a favorite or press + to connect.")
-        case .connecting:
-            VStack { ProgressView(); Text("Connecting...") }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-        case .connected:
-            VStack(spacing: 0) {
-                if let message = session.errorMessage {
-                    HStack {
-                        Text(message).foregroundStyle(.red).lineLimit(3)
-                        Spacer()
-                        Button("Dismiss") { session.dismissError() }
-                    }
-                    .padding(8)
-                    .background(.red.opacity(0.1))
-                }
-                RemoteBrowserView(model: model)
-            }
-        case .failed(let message):
-            VStack(spacing: 8) {
-                Text(message).foregroundStyle(.red)
-                if session.entries.isEmpty {
-                    placeholder("Pick a favorite or press + to connect.")
-                } else {
-                    RemoteBrowserView(model: model)
-                }
-            }
-        }
-    }
-
     static func hostPort(_ host: String, _ port: Int) -> String {
         host.contains(":") ? "[\(host)]:\(port)" : "\(host):\(port)"
-    }
-
-    private func placeholder(_ text: String) -> some View {
-        Text(text).foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }

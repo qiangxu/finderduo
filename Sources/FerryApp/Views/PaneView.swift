@@ -113,12 +113,10 @@ struct PaneView: View {
                 provider.registerFileRepresentation(
                     forTypeIdentifier: type.identifier, fileOptions: [], visibility: .all
                 ) { completion in
-                    let dir = FileManager.default.temporaryDirectory
-                        .appendingPathComponent("ferry-drag-\(UUID().uuidString)", isDirectory: true)
-                    let url = dir.appendingPathComponent(delegate.name)
                     Task {
                         do {
-                            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                            let dir = try FerryDragTemp.makeItemDirectory()
+                            let url = dir.appendingPathComponent(delegate.name)
                             try await RemoteFilePromiseDelegate.write(
                                 path: delegate.path, from: try await delegate.sourceProvider(), to: url)
                             completion(url, false, nil)

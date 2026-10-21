@@ -88,3 +88,29 @@ struct PaneDragPayload: Codable {
 
     static let type = UTType(exportedAs: "com.ferry.pane-items", conformingTo: .data)
 }
+
+/// A single fixed scratch directory for remote drag-outs. Files are written into a per-drag
+/// subdirectory so names never collide, and the whole tree is swept at app launch (R14-1) —
+/// macOS gives us no "drop finished" callback, so a fixed, sweepable root is how these temp
+/// copies get reclaimed instead of leaking one orphaned parent per drag.
+enum FerryDragTemp {
+    static var directory: URL {
+        FileManager.default.temporaryDirectory.appendingPathComponent("ferry-drag", isDirectory: true)
+    }
+
+    /// Removes every leftover drag-out temp from previous runs. Safe to call at launch.
+    static func sweep() {
+        try? FileManager.default.removeItem(at: directory)
+    }
+
+    /// Creates and returns a fresh per-drag subdirectory under the fixed root.
+    static func makeItemDirectory() throws -> URL {
+        let dir = directory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+}
+
+extension RemoteEntry: Identifiable {
+    public var id: String { path }
+}

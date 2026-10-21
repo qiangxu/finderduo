@@ -23,17 +23,28 @@ public let defaultConnector: Connector = { host, port, user, auth, validator, ju
     )
 }
 
-/// Human-readable text for connection and SFTP errors.
+/// Human-readable text for connection, SFTP and transfer errors.
 func describe(_ error: Error) -> String {
-    switch error as? SFTPError {
-    case .connectionFailed: return "Connection failed."
-    case .authenticationFailed: return "Authentication failed."
-    case .jumpConnectionFailed: return "Connection to the jump host failed."
-    case .jumpAuthenticationFailed: return "Authentication to the jump host failed."
-    case .hostKeyChanged(let fp): return "Host key changed (\(fp)). Possible man-in-the-middle."
-    case .hostKeyRejected: return "Host key rejected."
-    case .timeout: return "Connection timed out."
-    case .io(let message): return message
-    case nil: return String(describing: error)
+    if let sftp = error as? SFTPError {
+        switch sftp {
+        case .connectionFailed: return "Connection failed."
+        case .authenticationFailed: return "Authentication failed."
+        case .jumpConnectionFailed: return "Connection to the jump host failed."
+        case .jumpAuthenticationFailed: return "Authentication to the jump host failed."
+        case .hostKeyChanged(let fp): return "Host key changed (\(fp)). Possible man-in-the-middle."
+        case .hostKeyRejected: return "Host key rejected."
+        case .timeout: return "Connection timed out."
+        case .io(let message): return message
+        }
     }
+    if let transfer = error as? TransferError {
+        switch transfer {
+        case .notFound(let path): return "找不到：\(path)"
+        case .directoryOverFileConflict(let path):
+            return "目标位置已存在同名文件，无法把目录并进去：\(path)"
+        case .maxDepthExceeded(let path): return "目录层级过深，已停止：\(path)"
+        }
+    }
+    if error is CancellationError { return "操作已取消。" }
+    return (error as NSError).localizedDescription
 }

@@ -1,6 +1,21 @@
 import FerryKit
 import SwiftUI
 
+/// Maps a favorite's stored color label to a SwiftUI color (moved here from the deleted
+/// FavoritesSidebar; used by the source headers below).
+public func colorFromLabel(_ label: String?) -> Color {
+    switch label {
+    case "red": return .red
+    case "orange": return .orange
+    case "yellow": return .yellow
+    case "green": return .green
+    case "blue": return .blue
+    case "purple": return .purple
+    case "gray": return .gray
+    default: return .clear
+    }
+}
+
 /// Rename request for a recents entry.
 private struct RecentRenameTarget: Identifiable {
     let id: UUID
@@ -130,9 +145,9 @@ struct RecentsSidebar: View {
             if let fav = favorite {
                 Button("编辑连接...") { editing = fav; showConnect = true }
                 Button("忘记 host") {
-                    model.session.forgetHost(host: fav.host, port: fav.port)
+                    model.forgetHost(host: fav.host, port: fav.port)
                     if let j = fav.jumpHost, !j.isEmpty {
-                        model.session.forgetHost(host: j, port: fav.jumpPort)
+                        model.forgetHost(host: j, port: fav.jumpPort)
                     }
                 }
                 Button("删除连接", role: .destructive) { model.remove(fav) }
