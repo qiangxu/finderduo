@@ -12,12 +12,26 @@ struct RecentsSidebar: View {
     @ObservedObject var model: AppModel
     @ObservedObject var coordinator: BrowserCoordinator
     @ObservedObject var finder: FinderSync
+    @ObservedObject var left: PaneViewModel
+    @ObservedObject var right: PaneViewModel
     @Binding var showConnect: Bool
     @Binding var editing: Favorite?
 
     @State private var entries: [RecentEntry] = []
     @State private var renameTarget: RecentRenameTarget?
     @State private var renameText: String = ""
+
+    init(model: AppModel, coordinator: BrowserCoordinator, finder: FinderSync,
+         showConnect: Binding<Bool>, editing: Binding<Favorite?>) {
+        self.model = model
+        self.coordinator = coordinator
+        self.finder = finder
+        // Nested ObservableObjects aren't observed through the coordinator, so observe panes directly.
+        self.left = coordinator.left
+        self.right = coordinator.right
+        self._showConnect = showConnect
+        self._editing = editing
+    }
 
     var body: some View {
         List {
@@ -29,8 +43,15 @@ struct RecentsSidebar: View {
             }
         }
         .onAppear(perform: reload)
-        .onChange(of: coordinator.left.currentPath) { _, _ in reload() }
-        .onChange(of: coordinator.right.currentPath) { _, _ in reload() }
+        // A pane publishes currentPath/entries and then records into recents synchronously (no await
+        // between), and onChange runs after that turn, so reload() sees the new entry. Source and
+        // entries are watched too so revisits of the same path (which refresh lastVisited) reload.
+        .onChange(of: left.currentPath) { _, _ in reload() }
+        .onChange(of: right.currentPath) { _, _ in reload() }
+        .onChange(of: left.source) { _, _ in reload() }
+        .onChange(of: right.source) { _, _ in reload() }
+        .onChange(of: left.entries.count) { _, _ in reload() }
+        .onChange(of: right.entries.count) { _, _ in reload() }
         .onChange(of: finder.currentPath) { _, _ in reload() }
         .alert("改显示名", isPresented: Binding(
             get: { renameTarget != nil },
@@ -164,8 +185,12 @@ struct RecentsSidebar: View {
         guard !trimmed.isEmpty, var list = try? coordinator.recents.load(),
               let i = list.firstIndex(where: { $0.id == id }) else { return }
         list[i].displayName = trimmed
-        try? coordinator.recents.save(list)
-        entries = list
+        do {
+            try coordinator.recents.save(list)
+            entries = list
+        } catch {
+            // Keep the old entries so the UI never shows an unpersisted name.
+        }
     }
 
     private static func name(of path: String) -> String {
