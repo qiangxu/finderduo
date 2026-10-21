@@ -7,12 +7,14 @@ public protocol FileReadHandle: Sendable {
     /// Reads up to `length` bytes at `offset`. May return fewer bytes than
     /// requested (advance by `data.count`); an empty result means EOF.
     func read(offset: UInt64, length: Int) async throws -> Data
+    /// Idempotent: closing an already-closed handle is a no-op.
     func close() async throws
 }
 
 /// An opened file for chunked writing, created/truncated on open.
 public protocol FileWriteHandle: Sendable {
     func write(_ data: Data, at offset: UInt64) async throws
+    /// Idempotent: closing an already-closed handle is a no-op.
     func close() async throws
 }
 

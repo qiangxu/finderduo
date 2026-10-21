@@ -78,6 +78,7 @@ public struct LocalFileSource: FileSource {
 private final class LocalHandle: FileReadHandle, FileWriteHandle, @unchecked Sendable {
     private let handle: FileHandle
     private let lock = NSLock()
+    private var closed = false
 
     init(_ handle: FileHandle) { self.handle = handle }
 
@@ -95,6 +96,8 @@ private final class LocalHandle: FileReadHandle, FileWriteHandle, @unchecked Sen
 
     func close() async throws {
         lock.lock(); defer { lock.unlock() }
+        if closed { return }
+        closed = true
         try handle.close()
     }
 }

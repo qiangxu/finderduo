@@ -17,7 +17,7 @@ public enum AuthInput: Sendable {
 /// Host-key validation runs through the injected `HostKeyValidating` before the
 /// connection is accepted; a rejected key aborts `connect` and no session is
 /// returned.
-public actor SFTPSession {
+public actor SFTPSession: FileSource {
     private let client: SSHClient
     /// The jump (ProxyJump) client, when connected through one. It must outlive
     /// `client` (the forwarded `target` session rides on it), so it is torn down
@@ -243,48 +243,130 @@ public actor SFTPSession {
         }
     }
 
-    public func download(_ remotePath: String, to localURL: URL) async throws {
+    // MARK: - File operations
+
+    public func makeDirectory(_ path: String) async throws {
+        do { try await sftp.createDirectory(atPath: path) } catch {
+            throw SFTPError.io("mkdir failed: \(error)")
+        }
+    }
+
+    public func rename(_ from: String, to: String) async throws {
+        do { try await sftp.rename(at: from, to: to) } catch {
+            throw SFTPError.io("rename failed: \(error)")
+        }
+    }
+
+    /// Files are removed with `rm`; directories recursively (children first,
+    /// then `rmdir`). Symlinks are removed as links, never followed.
+    public func remove(_ path: String, isDirectory: Bool) async throws {
         do {
-            let file = try await sftp.openFile(filePath: remotePath, flags: .read)
-            do {
-                let buffer = try await file.readAll()
-                try await file.close()
-                let data = Data(buffer.readableBytesView)
-                try data.write(to: localURL, options: .atomic)
-            } catch {
-                try? await file.close()
-                throw error
+            if isDirectory {
+                try await removeTree(path)
+            } else {
+                try await sftp.remove(at: path)
             }
         } catch let error as SFTPError {
             throw error
         } catch {
+            throw SFTPError.io("remove failed: \(error)")
+        }
+    }
+
+    private func removeTree(_ path: String) async throws {
+        for entry in try await list(path) {
+            if entry.isDirectory {
+                try await removeTree(entry.path)
+            } else {
+                try await sftp.remove(at: entry.path)
+            }
+        }
+        try await sftp.rmdir(at: path)
+    }
+
+    public func fileSize(_ path: String) async throws -> Int64 {
+        do {
+            let attributes = try await sftp.getAttributes(at: path)
+            return Int64(clamping: attributes.size ?? 0)
+        } catch {
+            throw SFTPError.io("stat failed: \(error)")
+        }
+    }
+
+    public func openRead(_ path: String) async throws -> FileReadHandle {
+        do {
+            return SFTPFileHandle(try await sftp.openFile(filePath: path, flags: .read))
+        } catch {
+            throw SFTPError.io("open for read failed: \(error)")
+        }
+    }
+
+    public func openWrite(_ path: String) async throws -> FileWriteHandle {
+        do {
+            return SFTPFileHandle(
+                try await sftp.openFile(filePath: path, flags: [.write, .create, .truncate])
+            )
+        } catch {
+            throw SFTPError.io("open for write failed: \(error)")
+        }
+    }
+
+    // MARK: - Streaming transfer helpers (built on chunked I/O)
+
+    /// One SFTP data packet. Larger chunks (256 KiB) stalled uploads past ~500 KB
+    /// against the loopback server (pipelined sub-writes), so stay at 32 KiB.
+    private static let chunkSize = 32 * 1024
+
+    /// Streams a remote file to `localURL` chunk by chunk (never whole-file in memory).
+    public func download(_ remotePath: String, to localURL: URL) async throws {
+        let fm = FileManager.default
+        guard fm.createFile(atPath: localURL.path, contents: nil) else {
+            throw SFTPError.io("cannot create local file at \(localURL.path)")
+        }
+        do {
+            let out = try FileHandle(forWritingTo: localURL)
+            defer { try? out.close() }
+            let source = try await openRead(remotePath)
+            do {
+                var offset: UInt64 = 0
+                while true {
+                    let chunk = try await source.read(offset: offset, length: Self.chunkSize)
+                    if chunk.isEmpty { break }
+                    try out.write(contentsOf: chunk)
+                    offset += UInt64(chunk.count)
+                }
+                try await source.close()
+            } catch {
+                try? await source.close()
+                throw error
+            }
+        } catch {
+            try? fm.removeItem(at: localURL)
+            if let error = error as? SFTPError { throw error }
             throw SFTPError.io("download failed: \(error)")
         }
     }
 
+    /// Streams a local file to the remote path chunk by chunk.
     public func upload(_ localURL: URL, to remotePath: String) async throws {
-        let data: Data
+        let input: FileHandle
         do {
-            data = try Data(contentsOf: localURL)
+            input = try FileHandle(forReadingFrom: localURL)
         } catch {
             throw SFTPError.io("cannot read local file: \(error)")
         }
-
+        defer { try? input.close() }
+        let sink = try await openWrite(remotePath)
         do {
-            let file = try await sftp.openFile(
-                filePath: remotePath,
-                flags: [.write, .create, .truncate]
-            )
-            do {
-                try await file.write(ByteBuffer(bytes: data))
-                try await file.close()
-            } catch {
-                try? await file.close()
-                throw error
+            var offset: UInt64 = 0
+            while let chunk = try input.read(upToCount: Self.chunkSize), !chunk.isEmpty {
+                try await sink.write(chunk, at: offset)
+                offset += UInt64(chunk.count)
             }
-        } catch let error as SFTPError {
-            throw error
+            try await sink.close()
         } catch {
+            try? await sink.close()
+            if let error = error as? SFTPError { throw error }
             throw SFTPError.io("upload failed: \(error)")
         }
     }
@@ -421,5 +503,31 @@ private final class PolicyHostKeyDelegate: NIOSSHClientServerAuthenticationDeleg
         let length = (Int(bytes[0]) << 24) | (Int(bytes[1]) << 16) | (Int(bytes[2]) << 8) | Int(bytes[3])
         guard length > 0, bytes.count >= 4 + length else { return "" }
         return String(decoding: bytes[4 ..< (4 + length)], as: UTF8.self)
+    }
+}
+
+/// Wraps a Citadel `SFTPFile` held across chunks. `close()` is idempotent.
+private final class SFTPFileHandle: FileReadHandle, FileWriteHandle, @unchecked Sendable {
+    private let file: SFTPFile
+    private let closed = NIOLockedValueBox(false)
+
+    init(_ file: SFTPFile) { self.file = file }
+
+    func read(offset: UInt64, length: Int) async throws -> Data {
+        let buffer = try await file.read(from: offset, length: UInt32(clamping: length))
+        return Data(buffer.readableBytesView)
+    }
+
+    func write(_ data: Data, at offset: UInt64) async throws {
+        try await file.write(ByteBuffer(bytes: data), at: offset)
+    }
+
+    func close() async throws {
+        let first = closed.withLockedValue { c -> Bool in
+            if c { return false }
+            c = true
+            return true
+        }
+        if first { try await file.close() }
     }
 }
