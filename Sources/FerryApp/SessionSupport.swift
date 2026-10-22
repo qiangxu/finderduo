@@ -43,6 +43,7 @@ func describe(_ error: Error) -> String {
         case .directoryOverFileConflict(let path):
             return "目标位置已存在同名文件，无法把目录并进去：\(path)"
         case .maxDepthExceeded(let path): return "目录层级过深，已停止：\(path)"
+        case .destinationInsideSource(let path): return "不能把目录拷贝或移动到它自己的子目录里：\(path)"
         }
     }
     if error is CancellationError { return "操作已取消。" }

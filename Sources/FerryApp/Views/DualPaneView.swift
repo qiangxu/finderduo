@@ -30,6 +30,9 @@ struct DualPaneView: View {
                 pane(.left, coordinator.left)
                 pane(.right, coordinator.right)
             }
+            if let progress = coordinator.transferProgress {
+                transferBar(progress)
+            }
         }
         .confirmationDialog(
             "目标位置已存在同名文件",
@@ -42,6 +45,30 @@ struct DualPaneView: View {
         } message: {
             Text(conflicts.pendingPath ?? "")
         }
+    }
+
+    /// A slim bottom bar shown while a transfer runs. Determinate once the
+    /// engine knows the total byte count, indeterminate until then.
+    @ViewBuilder
+    private func transferBar(_ progress: TransferProgress) -> some View {
+        let name = (progress.currentItem as NSString).lastPathComponent
+        HStack(spacing: 8) {
+            if progress.totalBytes > 0 {
+                ProgressView(value: Double(progress.completedBytes),
+                             total: Double(progress.totalBytes))
+                    .frame(maxWidth: 240)
+            } else {
+                ProgressView().controlSize(.small)
+            }
+            Text(name.isEmpty ? "正在传输…" : "正在传输 \(name)")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+            Spacer()
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(.bar)
     }
 
     private func pane(_ side: PaneSide, _ model: PaneViewModel) -> some View {

@@ -80,6 +80,10 @@ public final class FinderSync: ObservableObject {
     private let query: FinderQuerying
     private let recents: RecentsStore
     private let now: () -> Date
+    /// The Finder paths seen on the previous tick. A tick whose paths are
+    /// unchanged skips the recents load+save entirely; only a path that is new
+    /// since the last tick is upserted.
+    private var lastSeen: Set<String> = []
 
     public init(query: FinderQuerying, recents: RecentsStore, now: @escaping () -> Date = Date.init) {
         self.query = query
@@ -97,9 +101,13 @@ public final class FinderSync: ObservableObject {
             currentPath = front
             var seen: [String] = []
             for p in all + (front.map { [$0] } ?? []) where !seen.contains(p) { seen.append(p) }
-            for p in seen {
+            let seenSet = Set(seen)
+            // Nothing changed since the last tick: don't touch recents.json.
+            guard seenSet != lastSeen else { return }
+            for p in seen where !lastSeen.contains(p) {
                 _ = try? recents.upsert(source: .local, path: p, origin: .finder, now: now())
             }
+            lastSeen = seenSet
         } catch is FinderPermissionDenied {
             available = false
         } catch {

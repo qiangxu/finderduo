@@ -201,21 +201,21 @@ private struct TempDirectoryHandle: SFTPDirectoryHandle {
     let delegate: TempDirSFTPDelegate
 
     func listFiles(context: SSHContext) async throws -> [SFTPFileListing] {
-        let entries = (try? FileManager.default.contentsOfDirectory(
-            at: url,
-            includingPropertiesForKeys: nil,
-            options: []
-        )) ?? []
+        // `contentsOfDirectory(atPath:)` follows a symlinked directory the way a
+        // real SFTP server's opendir/readdir does (the `at: URL` variant does
+        // not), so listing a path that is itself a link yields the link target's
+        // children — the behaviour data-safety tests must exercise.
+        let names = ((try? FileManager.default.contentsOfDirectory(atPath: url.path)) ?? [])
+            .sorted()
 
-        let components = entries
-            .sorted { $0.lastPathComponent < $1.lastPathComponent }
-            .map { entry in
-                SFTPPathComponent(
-                    filename: entry.lastPathComponent,
-                    longname: delegate.longname(for: entry, name: entry.lastPathComponent),
-                    attributes: delegate.attributes(for: entry, followingSymlinks: false)
-                )
-            }
+        let components = names.map { name -> SFTPPathComponent in
+            let entry = url.appendingPathComponent(name)
+            return SFTPPathComponent(
+                filename: name,
+                longname: delegate.longname(for: entry, name: name),
+                attributes: delegate.attributes(for: entry, followingSymlinks: false)
+            )
+        }
 
         return [SFTPFileListing(path: components)]
     }

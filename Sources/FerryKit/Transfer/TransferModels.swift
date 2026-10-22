@@ -53,6 +53,10 @@ public enum TransferError: Error, Equatable {
     /// Directory recursion exceeded the safety depth cap (a backstop against
     /// pathological nesting / symlink loops).
     case maxDepthExceeded(String)
+    /// A copy/move would place a directory inside itself or one of its own
+    /// descendants (same filesystem), which would recurse into the growing
+    /// destination. The engine refuses rather than recurse to the depth cap.
+    case destinationInsideSource(String)
 }
 
 /// A snapshot of a running transfer request. `completedBytes` never decreases

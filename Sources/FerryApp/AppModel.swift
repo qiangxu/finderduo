@@ -39,6 +39,16 @@ private final class FavoritesHolder: @unchecked Sendable {
     var value: [Favorite] = []
 }
 
+/// Bridges the `TransferEngine`'s progress callback (invoked off the main actor)
+/// to the `BrowserCoordinator`'s published value on the main actor. The
+/// coordinator is wired in after it is constructed.
+private final class ProgressRelay: @unchecked Sendable {
+    weak var coordinator: BrowserCoordinator?
+    func emit(_ progress: TransferProgress) {
+        Task { @MainActor [weak self] in self?.coordinator?.reportProgress(progress) }
+    }
+}
+
 @MainActor
 public final class AppModel: ObservableObject {
     nonisolated public static let keychainService = "com.ferry.sftp"
@@ -123,7 +133,12 @@ public final class AppModel: ObservableObject {
         // never appears (the engine would silently skip).
         let conflicts = ConflictPrompter()
         self.conflicts = conflicts
-        let transfer = TransferEngine(resolveConflict: { dest in await conflicts.ask(dest) })
+        // Relay engine progress to the coordinator (wired below) so DualPaneView
+        // can show a progress bar during a transfer.
+        let progressRelay = ProgressRelay()
+        let transfer = TransferEngine(
+            resolveConflict: { dest in await conflicts.ask(dest) },
+            onProgress: { progress in progressRelay.emit(progress) })
         self.transfer = transfer
 
         self.finder = FinderSync(query: finderQuery, recents: recents)
@@ -136,6 +151,7 @@ public final class AppModel: ObservableObject {
         self.coordinator = BrowserCoordinator(
             left: makePane(), right: makePane(), pool: pool, recents: recents,
             transfer: transfer, conflicts: conflicts)
+        progressRelay.coordinator = coordinator
 
         // Publish the loaded favorites (after all stored properties are initialized).
         self.favorites = loaded

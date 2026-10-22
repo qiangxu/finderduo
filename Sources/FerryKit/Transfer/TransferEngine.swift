@@ -117,6 +117,29 @@ public actor TransferEngine {
             let name = Self.baseName(item)
             let destPath = Self.join(req.destinationDir, name)
 
+            // A symlink that resolves to a directory is left untouched by a
+            // top-level copy or move, exactly as `transferDirectory` leaves such
+            // links when it meets them in recursion. Streaming one as a leaf
+            // opens a directory as a file (which never returns a usable read),
+            // and following it would copy — or, on a move, recurse-delete — the
+            // link target's contents. The remote has no Trash, so that would be
+            // unrecoverable; skipping leaves both the link and its target intact.
+            // Tolerate a lookup that can't resolve the item (e.g. a source whose
+            // listing doesn't enumerate it): treat it as not-a-dir-symlink and
+            // let the normal path handle — or surface — it.
+            if (try? await isSymlinkToDirectory(item, on: req.source)) == true { continue }
+
+            // Refuse to copy/move a directory into itself or one of its own
+            // descendants (same filesystem only) — that recurses into the
+            // growing destination until the depth cap. A clean error beats a
+            // `maxDepthExceeded` backstop. Cross-source (e.g. two hosts) with an
+            // identical path is unrelated and allowed.
+            if Self.sameFilesystem(req.source, req.destination),
+               Self.isDescendantOrEqual(req.destinationDir, of: item),
+               try await isDirectory(item, on: req.source) {
+                throw TransferError.destinationInsideSource(item)
+            }
+
             switch req.kind {
             case .copy:
                 if try await isDirectory(item, on: req.source) {
@@ -135,7 +158,9 @@ public actor TransferEngine {
                     inDir: req.destinationDir, on: req.source)
 
             case .move:
-                if try await isDirectory(item, on: req.source) {
+                // Removal semantics: a symlink is treated as a non-directory so a
+                // move unlinks only the link, never recurse-deletes its target.
+                if try await removalIsDirectory(item, on: req.source) {
                     // Deletes each copied child, then rmdirs the empty source.
                     try await transferDirectory(
                         from: item, on: req.source, to: destPath, on: req.destination,
@@ -168,6 +193,9 @@ public actor TransferEngine {
         let sameSource = Self.isSameSource(req.source, req.destination)
         var total = 0
         for item in req.items {
+            // `execute` skips a top-level dir-symlink, so it moves no bytes:
+            // don't scan through the link and count the target's contents.
+            if (try? await isSymlinkToDirectory(item, on: req.source)) == true { continue }
             if req.kind == .move && sameSource {
                 let name = Self.baseName(item)
                 if Self.samePath(item, Self.join(req.destinationDir, name)) { continue }
@@ -211,7 +239,10 @@ public actor TransferEngine {
 
     public func delete(paths: [String], on src: FileSource) async throws {
         for path in paths {
-            let isDir = try await isDirectory(path, on: src)
+            // Removal semantics: a symlink-to-directory must be unlinked as a
+            // link, never recurse-deleted (which would follow the link and
+            // destroy the target's contents — unrecoverable on a remote).
+            let isDir = try await removalIsDirectory(path, on: src)
             try await src.remove(path, isDirectory: isDir)
         }
     }
@@ -245,7 +276,9 @@ public actor TransferEngine {
             try await source.rename(item, to: destPath)
             return
         }
-        if try await isDirectory(item, on: source) {
+        // Removal semantics: a symlink is a non-directory here, so the
+        // copy-then-delete path unlinks only the link, never its target.
+        if try await removalIsDirectory(item, on: source) {
             try await transferDirectory(
                 from: item, on: source, to: destPath, on: source,
                 deletingSource: true, depth: 0)
@@ -433,17 +466,42 @@ public actor TransferEngine {
 
     // MARK: - Stat
 
-    /// Whether `path` names a directory, determined from its parent listing
-    /// (the `FileSource` protocol has no single-path stat). Throws
-    /// `TransferError.notFound` if the parent listing has no such entry.
-    private func isDirectory(_ path: String, on source: FileSource) async throws -> Bool {
+    /// Looks up `path`'s entry from its parent listing (the `FileSource`
+    /// protocol has no single-path stat). Throws `TransferError.notFound` if the
+    /// parent listing has no such entry.
+    private func lookup(_ path: String, on source: FileSource) async throws -> RemoteEntry {
         let parent = Self.parentDir(path)
         let name = Self.baseName(path)
         let entries = try await source.list(parent)
         guard let entry = entries.first(where: { $0.name == name }) else {
             throw TransferError.notFound(path)
         }
-        return entry.resolvedIsDirectory
+        return entry
+    }
+
+    /// Whether navigation/copy should treat `path` as a directory — true for a
+    /// symlink that resolves to a directory. Use this to decide recursion.
+    private func isDirectory(_ path: String, on source: FileSource) async throws -> Bool {
+        try await lookup(path, on: source).resolvedIsDirectory
+    }
+
+    /// Whether `path` must be *removed* as a directory. A symlink is never a
+    /// directory here: this uses the raw lstat directory bit and excludes
+    /// symlinks, so removing a symlink-to-directory unlinks only the link and
+    /// never follows it into (and destroys) the link target's contents.
+    private func removalIsDirectory(_ path: String, on source: FileSource) async throws -> Bool {
+        let entry = try await lookup(path, on: source)
+        return entry.isDirectory && !entry.isSymlink
+    }
+
+    /// Whether `path` is a symbolic link that resolves to a directory. Such a
+    /// link is never followed at the top level of a copy/move/scan, matching how
+    /// `transferDirectory` skips it in recursion: following it would traverse
+    /// into the link target's contents, and streaming it as a leaf would open a
+    /// directory as a file.
+    private func isSymlinkToDirectory(_ path: String, on source: FileSource) async throws -> Bool {
+        let entry = try await lookup(path, on: source)
+        return entry.isSymlink && entry.resolvedIsDirectory
     }
 
     // MARK: - Path helpers
@@ -460,14 +518,33 @@ public actor TransferEngine {
         dir == "/" ? "/" + name : dir + "/" + name
     }
 
+    /// Strips a trailing slash (keeping a lone "/").
+    private static func normalize(_ p: String) -> String {
+        var s = p
+        while s.count > 1 && s.hasSuffix("/") { s.removeLast() }
+        return s
+    }
+
     /// Whether two paths name the same location, ignoring a trailing slash.
     private static func samePath(_ a: String, _ b: String) -> Bool {
-        func norm(_ p: String) -> String {
-            var s = p
-            while s.count > 1 && s.hasSuffix("/") { s.removeLast() }
-            return s
-        }
-        return norm(a) == norm(b)
+        normalize(a) == normalize(b)
+    }
+
+    /// Whether `candidate` is `ancestor` itself or a path nested inside it,
+    /// compared component-wise (so `/a/bc` is not "inside" `/a/b`).
+    private static func isDescendantOrEqual(_ candidate: String, of ancestor: String) -> Bool {
+        let a = normalize(ancestor)
+        let c = normalize(candidate)
+        if c == a { return true }
+        return c.hasPrefix(a == "/" ? "/" : a + "/")
+    }
+
+    /// Whether `a` and `b` are backed by the same filesystem, so a path-based
+    /// ancestor check is meaningful. True when they are the identical source
+    /// instance, or both are the local filesystem. Two different remote hosts
+    /// are not the same filesystem even when a path string matches.
+    private static func sameFilesystem(_ a: FileSource, _ b: FileSource) -> Bool {
+        isSameSource(a, b) || (a is LocalFileSource && b is LocalFileSource)
     }
 
     /// Picks a name not in `existing`, macOS-style: `foo copy.txt`,

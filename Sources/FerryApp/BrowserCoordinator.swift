@@ -39,6 +39,22 @@ public final class BrowserCoordinator: ObservableObject {
     public let right: PaneViewModel
     @Published public var focused: PaneSide = .left
     @Published public var lastError: String?
+    /// Progress of the transfer currently running, or nil when idle. Set while a
+    /// copy/move is in flight and cleared when it finishes, so the UI can show a
+    /// progress bar during a large transfer and hide it when done.
+    @Published public var transferProgress: TransferProgress?
+
+    /// True only between the start and end of a transfer. Gates late progress
+    /// callbacks (which hop onto the main actor asynchronously) so one that
+    /// lands after the transfer finished cannot resurrect a stale bar.
+    private var isTransferring = false
+
+    /// Receives a progress snapshot from the engine. Ignored when no transfer is
+    /// active. Called on the main actor.
+    public func reportProgress(_ progress: TransferProgress) {
+        guard isTransferring else { return }
+        transferProgress = progress
+    }
 
     public let pool: ConnectionPool
     public let recents: RecentsStore
@@ -75,6 +91,12 @@ public final class BrowserCoordinator: ObservableObject {
         let paths = items + externalURLs.map(\.path)
         guard !paths.isEmpty else { return }
         lastError = nil
+        isTransferring = true
+        transferProgress = TransferProgress(completedBytes: 0, totalBytes: 0, currentItem: "")
+        defer {
+            isTransferring = false
+            transferProgress = nil
+        }
         do {
             // showHidden:true sources so recursive copies include dotfiles; same SourceRef yields
             // the same instance on both ends, enabling the rename fast path for moves.

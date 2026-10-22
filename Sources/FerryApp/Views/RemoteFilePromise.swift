@@ -24,15 +24,6 @@ final class RemoteFilePromiseDelegate: NSObject, NSFilePromiseProviderDelegate {
         self.sourceProvider = sourceProvider
     }
 
-    /// An `NSFilePromiseProvider` backed by this delegate. The provider holds its delegate weakly,
-    /// so the delegate is also stored as the provider's `userInfo`.
-    func makeProvider(fileType: String? = nil) -> NSFilePromiseProvider {
-        let type = fileType ?? (UTType(filenameExtension: (name as NSString).pathExtension) ?? .data).identifier
-        let provider = NSFilePromiseProvider(fileType: type, delegate: self)
-        provider.userInfo = self
-        return provider
-    }
-
     // MARK: NSFilePromiseProviderDelegate
 
     nonisolated func filePromiseProvider(_ filePromiseProvider: NSFilePromiseProvider, fileNameForType fileType: String) -> String {
