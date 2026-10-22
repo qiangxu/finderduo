@@ -142,4 +142,29 @@ import Testing
         let destEntries = (try? FileManager.default.contentsOfDirectory(atPath: destDir.path)) ?? []
         #expect(destEntries.isEmpty, "a dir-symlink copy must not duplicate the target's contents")
     }
+
+    /// A same-source move of a dir-symlink onto a name that is already taken
+    /// leaves the link in place (a symlink is neither merged nor streamed): no
+    /// hang, the target survives, and the colliding entry is untouched.
+    @Test func sameSourceMoveOfDirSymlinkOntoTakenNameLeavesLink() async throws {
+        let root = try makeTempDir()
+        try makeLinkToDir(in: root)
+        let dest = root.appendingPathComponent("dest")
+        try FileManager.default.createDirectory(at: dest, withIntermediateDirectories: true)
+        try Data("other".utf8).write(to: dest.appendingPathComponent("link"))  // name collision
+
+        try await withSession(root: root) { session in
+            let engine = TransferEngine { _ in .skip }
+            try await engine.run(TransferRequest(
+                kind: .move, items: ["/link"],
+                source: session, destination: session,
+                destinationDir: "/dest"))
+        }
+
+        #expect(targetSurvives(root))
+        let top = (try? FileManager.default.contentsOfDirectory(atPath: root.path)) ?? []
+        #expect(top.contains("link"))  // left in place; the collision was not streamed
+        let collided = try? Data(contentsOf: dest.appendingPathComponent("link"))
+        #expect(collided.map { String(decoding: $0, as: UTF8.self) } == "other")  // untouched
+    }
 }

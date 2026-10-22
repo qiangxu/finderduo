@@ -207,6 +207,10 @@ public actor TransferEngine {
                 if Self.samePath(item, Self.join(req.destinationDir, name)) { continue }
                 let existing = try await req.source.list(req.destinationDir)
                 if !existing.contains(where: { $0.name == name }) { continue }
+                // Name is taken: moveSameSource leaves a dir-symlink in place
+                // (neither merged nor streamed), so it moves no bytes — don't
+                // scan through the link and overstate the total.
+                if (try? await isSymlinkToDirectory(item, on: req.source)) == true { continue }
             }
             total += try await scanSize(item, on: req.source, depth: 0)
         }
