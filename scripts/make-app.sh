@@ -33,6 +33,15 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
   <key>NSHighResolutionCapable</key><true/>
   <key>NSPrincipalClass</key><string>NSApplication</string>
   <key>CFBundleSupportedPlatforms</key><array><string>MacOSX</string></array>
+  <key>NSAppleEventsUsageDescription</key><string>Ferry 读取 Finder 最前窗口的目录，同步到最近访问。</string>
+  <key>UTExportedTypeDeclarations</key>
+  <array>
+    <dict>
+      <key>UTTypeIdentifier</key><string>com.ferry.pane-items</string>
+      <key>UTTypeDescription</key><string>Ferry pane items</string>
+      <key>UTTypeConformsTo</key><array><string>public.data</string></array>
+    </dict>
+  </array>
 </dict>
 </plist>
 PLIST

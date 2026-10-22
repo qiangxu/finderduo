@@ -19,12 +19,40 @@ public struct WorkspaceFileOpener: FileOpening {
 /// cache (skipped when a cached copy already exists), then hands the local URL
 /// to the opener. View-only; no write-back.
 public struct FileOpenCoordinator: Sendable {
-    private let session: SFTPSession
+    private let host: String
+    private let download: @Sendable (_ remotePath: String, _ to: URL) async throws -> Void
     private let cache: CachePaths
     private let opener: FileOpening
 
     public init(session: SFTPSession, cache: CachePaths, opener: FileOpening = WorkspaceFileOpener()) {
-        self.session = session
+        self.host = session.host
+        self.download = { path, url in try await session.download(path, to: url) }
+        self.cache = cache
+        self.opener = opener
+    }
+
+    /// Streams the file through any `FileSource` (chunked `openRead`). `host` keys the cache.
+    public init(source: FileSource, host: String, cache: CachePaths, opener: FileOpening = WorkspaceFileOpener()) {
+        self.host = host
+        self.download = { path, url in
+            let handle = try await source.openRead(path)
+            do {
+                FileManager.default.createFile(atPath: url.path, contents: nil)
+                let out = try FileHandle(forWritingTo: url)
+                defer { try? out.close() }
+                var offset: UInt64 = 0
+                while true {
+                    let chunk = try await handle.read(offset: offset, length: 256 * 1024)
+                    if chunk.isEmpty { break }
+                    try out.write(contentsOf: chunk)
+                    offset += UInt64(chunk.count)
+                }
+            } catch {
+                try? await handle.close()
+                throw error
+            }
+            try await handle.close()
+        }
         self.cache = cache
         self.opener = opener
     }
@@ -32,7 +60,7 @@ public struct FileOpenCoordinator: Sendable {
     public func open(_ entry: RemoteEntry) async throws {
         let fm = FileManager.default
         let url = cache.cacheURL(
-            host: session.host, remotePath: entry.path, mtime: entry.modified, size: entry.size
+            host: host, remotePath: entry.path, mtime: entry.modified, size: entry.size
         )
         if !fm.fileExists(atPath: url.path) {
             let dir = url.deletingLastPathComponent()
@@ -41,7 +69,7 @@ public struct FileOpenCoordinator: Sendable {
             // so a file at `url` is always complete.
             let part = dir.appendingPathComponent(".\(UUID().uuidString).part")
             do {
-                try await session.download(entry.path, to: part)
+                try await download(entry.path, part)
                 if fm.fileExists(atPath: url.path) {
                     // A concurrent open finished first; keep its copy.
                     try? fm.removeItem(at: part)

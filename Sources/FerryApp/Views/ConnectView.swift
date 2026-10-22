@@ -64,7 +64,8 @@ struct ConnectView: View {
                 Button("Connect") {
                     if let fav = save() {
                         dismiss()
-                        Task { await model.session.connect(fav) }
+                        // Open the new connection in the focused pane of the dual-pane browser.
+                        Task { await model.coordinator.openInFocusedPane(source: .favorite(fav.id), path: nil) }
                     }
                 }
                 .keyboardShortcut(.defaultAction)

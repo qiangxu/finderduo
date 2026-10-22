@@ -50,6 +50,23 @@ struct TempDirSFTPDelegate: SFTPDelegate {
     }
 
     fileprivate func attributes(for url: URL) -> SFTPFileAttributes {
+        attributes(for: url, followingSymlinks: true)
+    }
+
+    /// `followingSymlinks: false` behaves like lstat: a symlink reports the
+    /// symlink type bits (0o120000). Directory listings use this form, while
+    /// stat (`fileAttributes(atPath:)`) follows the link.
+    fileprivate func attributes(for url: URL, followingSymlinks: Bool) -> SFTPFileAttributes {
+        if !followingSymlinks,
+           let type = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.type] as? FileAttributeType,
+           type == .typeSymbolicLink {
+            var attributes = SFTPFileAttributes()
+            attributes.size = 0
+            attributes.permissions = 0o120000 | 0o777
+            attributes.accessModificationTime = .init(
+                accessTime: Date(timeIntervalSince1970: 0), modificationTime: Date(timeIntervalSince1970: 0))
+            return attributes
+        }
         let fileManager = FileManager.default
         var isDirectory: ObjCBool = false
         let exists = fileManager.fileExists(atPath: url.path, isDirectory: &isDirectory)
@@ -184,21 +201,21 @@ private struct TempDirectoryHandle: SFTPDirectoryHandle {
     let delegate: TempDirSFTPDelegate
 
     func listFiles(context: SSHContext) async throws -> [SFTPFileListing] {
-        let entries = (try? FileManager.default.contentsOfDirectory(
-            at: url,
-            includingPropertiesForKeys: nil,
-            options: []
-        )) ?? []
+        // `contentsOfDirectory(atPath:)` follows a symlinked directory the way a
+        // real SFTP server's opendir/readdir does (the `at: URL` variant does
+        // not), so listing a path that is itself a link yields the link target's
+        // children — the behaviour data-safety tests must exercise.
+        let names = ((try? FileManager.default.contentsOfDirectory(atPath: url.path)) ?? [])
+            .sorted()
 
-        let components = entries
-            .sorted { $0.lastPathComponent < $1.lastPathComponent }
-            .map { entry in
-                SFTPPathComponent(
-                    filename: entry.lastPathComponent,
-                    longname: delegate.longname(for: entry, name: entry.lastPathComponent),
-                    attributes: delegate.attributes(for: entry)
-                )
-            }
+        let components = names.map { name -> SFTPPathComponent in
+            let entry = url.appendingPathComponent(name)
+            return SFTPPathComponent(
+                filename: name,
+                longname: delegate.longname(for: entry, name: name),
+                attributes: delegate.attributes(for: entry, followingSymlinks: false)
+            )
+        }
 
         return [SFTPFileListing(path: components)]
     }

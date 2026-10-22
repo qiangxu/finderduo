@@ -30,39 +30,152 @@ public final class HostKeyPrompter: ObservableObject {
     }
 }
 
-/// Composition root: wires stores and the session view model with default locations.
+/// Composition root: builds and owns the connection pool, recents store, transfer engine,
+/// Finder sync and the dual-pane `BrowserCoordinator`, and runs the one-time
+/// favorites→recents migration on launch.
+/// Holds the current favorites so pool/pane closures can read them without capturing `self`
+/// during `AppModel.init` (and so they always see the latest list after edits).
+private final class FavoritesHolder: @unchecked Sendable {
+    var value: [Favorite] = []
+}
+
+/// Bridges the `TransferEngine`'s progress callback (invoked off the main actor)
+/// to the `BrowserCoordinator`'s published value on the main actor. The
+/// coordinator is wired in after it is constructed.
+private final class ProgressRelay: @unchecked Sendable {
+    weak var coordinator: BrowserCoordinator?
+    func emit(_ progress: TransferProgress) {
+        Task { @MainActor [weak self] in self?.coordinator?.reportProgress(progress) }
+    }
+}
+
 @MainActor
 public final class AppModel: ObservableObject {
-    public static let keychainService = "com.ferry.sftp"
+    nonisolated public static let keychainService = "com.ferry.sftp"
 
-    public let session: SessionViewModel
     public let prompter: HostKeyPrompter
-    public let credentials = CredentialStore(service: AppModel.keychainService)
+    public let credentials: CredentialStore
     public let favoritesStore: FavoritesStore
 
-    @Published public var favorites: [Favorite] = []
+    public let pool: ConnectionPool
+    public let recents: RecentsStore
+    public let transfer: TransferEngine
+    public let finder: FinderSync
+    public let conflicts: ConflictPrompter
+    public let coordinator: BrowserCoordinator
+
+    @Published public var favorites: [Favorite] = [] {
+        didSet { favoritesHolder.value = favorites }
+    }
     @Published public var errorMessage: String?
 
-    public init() {
+    private let favoritesHolder = FavoritesHolder()
+
+    /// Guards the one-time default landing of both panes at HOME.
+    private var didLandDefaultPanes = false
+
+    public convenience init() {
+        self.init(
+            favoritesURL: nil, recentsURL: nil, knownHostsURL: nil, cacheRoot: nil,
+            keychainService: AppModel.keychainService, finderQuery: AppleScriptFinderQuery())
+    }
+
+    /// Designated init. File URLs default to the real Application Support locations; tests
+    /// inject temp paths and a stub Finder query.
+    public init(
+        favoritesURL: URL?,
+        recentsURL: URL?,
+        knownHostsURL: URL?,
+        cacheRoot: URL?,
+        keychainService: String = AppModel.keychainService,
+        finderQuery: FinderQuerying = AppleScriptFinderQuery()
+    ) {
+        let support = FileManager.default.temporaryDirectory
+        let favURL = favoritesURL ?? (try? FavoritesStore.defaultFileURL()) ?? support.appendingPathComponent("favorites.json")
+        let recURL = recentsURL ?? (try? RecentsStore.defaultFileURL()) ?? support.appendingPathComponent("recents.json")
+        let khURL = knownHostsURL ?? (try? KnownHostsStore.defaultFileURL()) ?? support.appendingPathComponent("known_hosts")
+        let cacheURL = cacheRoot ?? (try? CachePaths.defaultRoot()) ?? support.appendingPathComponent("FerryCache")
+
         let prompter = HostKeyPrompter()
         self.prompter = prompter
-        let creds = CredentialStore(service: AppModel.keychainService)
-        let support = FileManager.default.temporaryDirectory
-        let favURL = (try? FavoritesStore.defaultFileURL()) ?? support.appendingPathComponent("favorites.json")
-        let khURL = (try? KnownHostsStore.defaultFileURL()) ?? support.appendingPathComponent("known_hosts")
-        let cacheRoot = (try? CachePaths.defaultRoot()) ?? support.appendingPathComponent("FerryCache")
-        favoritesStore = FavoritesStore(fileURL: favURL)
-        session = SessionViewModel(
-            knownHosts: KnownHostsStore(fileURL: khURL),
-            cache: CachePaths(root: cacheRoot),
-            passwordProvider: { id in (try? creds.password(for: id)) ?? nil },
-            confirmHostKey: { host, port, fingerprint in await prompter.ask(host: host, port: port, fingerprint: fingerprint) }
-        )
-        reload()
+        let creds = CredentialStore(service: keychainService)
+        self.credentials = creds
+        self.favoritesStore = FavoritesStore(fileURL: favURL)
+        let recents = RecentsStore(fileURL: recURL)
+        self.recents = recents
+
+        // Sweep any leftover drag-out temp files from a previous run (R14-1).
+        FerryDragTemp.sweep()
+
+        let knownHosts = KnownHostsStore(fileURL: khURL)
+        let confirmHostKey: @Sendable (_ host: String, _ port: Int, _ fingerprint: String) async -> Bool = {
+            host, port, fingerprint in await prompter.ask(host: host, port: port, fingerprint: fingerprint)
+        }
+
+        // Favorites are read eagerly so the pool and panes can resolve favorite ids; the
+        // holder is read by the closures below and kept current by `favorites.didSet`.
+        var loaded: [Favorite] = []
+        do { loaded = try favoritesStore.load() } catch { loaded = [] }
+        favoritesHolder.value = loaded
+        let holder = favoritesHolder
+
+        let pool = ConnectionPool(
+            favorites: { holder.value },
+            knownHosts: knownHosts,
+            credentials: creds,
+            confirmHostKey: confirmHostKey)
+        self.pool = pool
+
+        let cache = CachePaths(root: cacheURL)
+
+        // R13-1: one shared ConflictPrompter drives both the engine's resolveConflict callback
+        // and the dialog the coordinator/DualPaneView observe. Without this the overwrite dialog
+        // never appears (the engine would silently skip).
+        let conflicts = ConflictPrompter()
+        self.conflicts = conflicts
+        // Relay engine progress to the coordinator (wired below) so DualPaneView
+        // can show a progress bar during a transfer.
+        let progressRelay = ProgressRelay()
+        let transfer = TransferEngine(
+            resolveConflict: { dest in await conflicts.ask(dest) },
+            onProgress: { progress in progressRelay.emit(progress) })
+        self.transfer = transfer
+
+        self.finder = FinderSync(query: finderQuery, recents: recents)
+
+        let favoritesClosure: () -> [Favorite] = { holder.value }
+        func makePane() -> PaneViewModel {
+            PaneViewModel(source: .local, pool: pool, favorites: favoritesClosure,
+                          recents: recents, cache: cache)
+        }
+        self.coordinator = BrowserCoordinator(
+            left: makePane(), right: makePane(), pool: pool, recents: recents,
+            transfer: transfer, conflicts: conflicts)
+        progressRelay.coordinator = coordinator
+
+        // Publish the loaded favorites (after all stored properties are initialized).
+        self.favorites = loaded
+
+        // One-time, idempotent migration: seed pinned recents from each favorite's bookmarks.
+        do { _ = try recents.migratePins(from: loaded) } catch { /* non-fatal: recents stays as-is */ }
+    }
+
+    /// Lands both panes on the local HOME directory. Called once when the window appears.
+    public func landDefaultPanes() async {
+        guard !didLandDefaultPanes else { return }
+        didLandDefaultPanes = true
+        await coordinator.left.open(source: .local, path: nil)
+        await coordinator.right.open(source: .local, path: nil)
     }
 
     public func reload() {
-        do { favorites = try favoritesStore.load() } catch { errorMessage = "Cannot load favorites: \(error)" }
+        do { favorites = try favoritesStore.load() } catch { errorMessage = "无法读取连接列表：\(error.localizedDescription)" }
+    }
+
+    /// Removes the stored host key so the next connect prompts again (TOFU).
+    public func forgetHost(host: String, port: Int) {
+        do { try pool.forgetHost(host: host, port: port) }
+        catch { errorMessage = "无法忘记 host：\(error.localizedDescription)" }
     }
 
     /// Saves metadata to the favorites file and the password (if any) to Keychain.
@@ -84,7 +197,7 @@ public final class AppModel: ObservableObject {
             favorites = list
             return true
         } catch {
-            errorMessage = "Save failed: \(error)"
+            errorMessage = "保存失败：\(error.localizedDescription)"
             return false
         }
     }
@@ -116,7 +229,7 @@ public final class AppModel: ObservableObject {
             try favoritesStore.save(list)
             favorites = list
         } catch {
-            errorMessage = "Save failed: \(error)"
+            errorMessage = "保存失败：\(error.localizedDescription)"
         }
     }
 
@@ -126,8 +239,9 @@ public final class AppModel: ObservableObject {
             let list = try favoritesStore.load().filter { $0.id != favorite.id }
             try favoritesStore.save(list)
             favorites = list
+            Task { await pool.disconnect(favorite.id) }
         } catch {
-            errorMessage = "Delete failed: \(error)"
+            errorMessage = "删除失败：\(error.localizedDescription)"
         }
     }
 }
