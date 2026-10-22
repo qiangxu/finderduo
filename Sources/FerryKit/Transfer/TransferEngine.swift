@@ -117,17 +117,21 @@ public actor TransferEngine {
             let name = Self.baseName(item)
             let destPath = Self.join(req.destinationDir, name)
 
-            // A symlink that resolves to a directory is left untouched by a
-            // top-level copy or move, exactly as `transferDirectory` leaves such
-            // links when it meets them in recursion. Streaming one as a leaf
-            // opens a directory as a file (which never returns a usable read),
-            // and following it would copy — or, on a move, recurse-delete — the
-            // link target's contents. The remote has no Trash, so that would be
-            // unrecoverable; skipping leaves both the link and its target intact.
-            // Tolerate a lookup that can't resolve the item (e.g. a source whose
-            // listing doesn't enumerate it): treat it as not-a-dir-symlink and
-            // let the normal path handle — or surface — it.
-            if (try? await isSymlinkToDirectory(item, on: req.source)) == true { continue }
+            // A symlink that resolves to a directory is not followed by a
+            // top-level copy or cross-source move, exactly as `transferDirectory`
+            // leaves such links when it meets them in recursion. Streaming one as
+            // a leaf opens a directory as a file (which never returns a usable
+            // read), and following it would copy — or, on a move, recurse-delete
+            // — the link target's contents (unrecoverable on a remote with no
+            // Trash); skipping leaves both the link and its target intact.
+            // A SAME-SOURCE move is exempt: it renames the link entry itself
+            // (`moveSameSource`), which moves the link without following it and
+            // must not be turned into a silent no-op. Tolerate a lookup that
+            // can't resolve the item (e.g. a source whose listing doesn't
+            // enumerate it): treat it as not-a-dir-symlink and let the normal
+            // path handle — or surface — it.
+            if !(req.kind == .move && sameSource),
+               (try? await isSymlinkToDirectory(item, on: req.source)) == true { continue }
 
             // Refuse to copy/move a directory into itself or one of its own
             // descendants (same filesystem only) — that recurses into the
@@ -193,9 +197,11 @@ public actor TransferEngine {
         let sameSource = Self.isSameSource(req.source, req.destination)
         var total = 0
         for item in req.items {
-            // `execute` skips a top-level dir-symlink, so it moves no bytes:
-            // don't scan through the link and count the target's contents.
-            if (try? await isSymlinkToDirectory(item, on: req.source)) == true { continue }
+            // `execute` skips a top-level dir-symlink (except on a same-source
+            // move, which renames the link), so it moves no bytes: don't scan
+            // through the link and count the target's contents.
+            if !(req.kind == .move && sameSource),
+               (try? await isSymlinkToDirectory(item, on: req.source)) == true { continue }
             if req.kind == .move && sameSource {
                 let name = Self.baseName(item)
                 if Self.samePath(item, Self.join(req.destinationDir, name)) { continue }
@@ -276,6 +282,11 @@ public actor TransferEngine {
             try await source.rename(item, to: destPath)
             return
         }
+        // The destination name is taken. A symlink-to-directory can be neither
+        // merged (it is not a real directory) nor streamed as a leaf (that opens
+        // a directory as a file, which never returns), so leave the link in
+        // place rather than hang or recurse into its target.
+        if try await isSymlinkToDirectory(item, on: source) { return }
         // Removal semantics: a symlink is a non-directory here, so the
         // copy-then-delete path unlinks only the link, never its target.
         if try await removalIsDirectory(item, on: source) {

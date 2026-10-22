@@ -96,4 +96,50 @@ import Testing
 
         #expect(targetSurvives(root), "a move of a dir-symlink must not destroy the target's contents")
     }
+
+    /// A SAME-SOURCE move of a symlink-to-directory renames the link entry
+    /// itself — it is moved, not followed and not silently dropped — and must
+    /// not hang (opening a directory as a file). The target is untouched.
+    @Test func sameSourceMoveOfDirSymlinkRenamesTheLink() async throws {
+        let root = try makeTempDir()
+        try makeLinkToDir(in: root)
+        try FileManager.default.createDirectory(
+            at: root.appendingPathComponent("dest"), withIntermediateDirectories: true)
+
+        try await withSession(root: root) { session in
+            let engine = TransferEngine { _ in .skip }
+            try await engine.run(TransferRequest(
+                kind: .move, items: ["/link"],
+                source: session, destination: session,  // same instance => same source
+                destinationDir: "/dest"))
+        }
+
+        #expect(targetSurvives(root))
+        let top = (try? FileManager.default.contentsOfDirectory(atPath: root.path)) ?? []
+        #expect(!top.contains("link"))  // the link moved out of root
+        let destEntries = (try? FileManager.default.contentsOfDirectory(
+            atPath: root.appendingPathComponent("dest").path)) ?? []
+        #expect(destEntries.contains("link"))  // and now lives under dest
+    }
+
+    /// Copying a symlink-to-directory does not follow it: the link target's
+    /// contents are never duplicated into the destination. (Ferry does not
+    /// follow directory symlinks during a transfer.)
+    @Test func copyOfDirSymlinkDoesNotFollowIntoTarget() async throws {
+        let root = try makeTempDir()
+        try makeLinkToDir(in: root)
+        let destDir = try makeTempDir()
+
+        try await withSession(root: root) { session in
+            let engine = TransferEngine { _ in .skip }
+            try await engine.run(TransferRequest(
+                kind: .copy, items: ["/link"],
+                source: session, destination: LocalFileSource(showHidden: true),
+                destinationDir: destDir.path))
+        }
+
+        #expect(targetSurvives(root))
+        let destEntries = (try? FileManager.default.contentsOfDirectory(atPath: destDir.path)) ?? []
+        #expect(destEntries.isEmpty, "a dir-symlink copy must not duplicate the target's contents")
+    }
 }
