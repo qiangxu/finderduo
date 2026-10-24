@@ -111,7 +111,10 @@ public final class PaneViewModel: ObservableObject {
             opener.open(url: URL(fileURLWithPath: entry.path))
         case .favorite(let id):
             let host = favorites().first(where: { $0.id == id })?.host ?? id.uuidString
-            let coordinator = FileOpenCoordinator(source: fs, host: host, cache: cache, opener: opener)
+            // Prefer the SFTPSession path: its download runs on a dedicated channel
+            // so opening a file never blocks browsing or other opens.
+            let coordinator = (fs as? SFTPSession).map { FileOpenCoordinator(session: $0, cache: cache, opener: opener) }
+                ?? FileOpenCoordinator(source: fs, host: host, cache: cache, opener: opener)
             do {
                 try await coordinator.open(entry)
             } catch {

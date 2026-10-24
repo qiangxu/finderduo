@@ -26,7 +26,9 @@ public struct FileOpenCoordinator: Sendable {
 
     public init(session: SFTPSession, cache: CachePaths, opener: FileOpening = WorkspaceFileOpener()) {
         self.host = session.host
-        self.download = { path, url in try await session.download(path, to: url) }
+        // Open-to-view downloads run on their own SFTP channel so a large file
+        // never blocks browsing or another open on the main channel.
+        self.download = { path, url in try await session.downloadIsolated(path, to: url) }
         self.cache = cache
         self.opener = opener
     }

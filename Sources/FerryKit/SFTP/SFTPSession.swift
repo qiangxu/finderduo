@@ -359,6 +359,71 @@ public actor SFTPSession: FileSource {
         }
     }
 
+    /// Read size for an open-to-view download. Larger than the 32 KiB upload
+    /// packet (uploads stall above it on loopback) so a big file needs far fewer
+    /// round trips; downloads have no such ceiling.
+    private static let openChunkSize = 256 * 1024
+
+    /// Downloads a remote file on its OWN SFTP channel, opened just for this
+    /// transfer and closed after. A large open therefore never blocks browsing
+    /// or other opens, which run on the main channel — and two opens run on two
+    /// channels, so one does not wait behind the other. Cooperatively cancellable
+    /// (Task cancellation removes the partial file); `onProgress` reports bytes
+    /// written so far.
+    public func downloadIsolated(
+        _ remotePath: String, to localURL: URL,
+        onProgress: (@Sendable (Int64) -> Void)? = nil
+    ) async throws {
+        let channel: SFTPClient
+        do { channel = try await client.openSFTP() }
+        catch { throw SFTPError.io("open channel failed: \(error)") }
+        do {
+            try await Self.streamToFile(
+                channel: channel, remotePath: remotePath, localURL: localURL, onProgress: onProgress)
+        } catch {
+            try? await channel.close()
+            throw error
+        }
+        try? await channel.close()
+    }
+
+    /// Streams a remote file over `channel` into `localURL`, chunk by chunk.
+    /// Removes the partial file on any failure (including cancellation).
+    private static func streamToFile(
+        channel: SFTPClient, remotePath: String, localURL: URL,
+        onProgress: (@Sendable (Int64) -> Void)?
+    ) async throws {
+        let fm = FileManager.default
+        guard fm.createFile(atPath: localURL.path, contents: nil) else {
+            throw SFTPError.io("cannot create local file at \(localURL.path)")
+        }
+        do {
+            let out = try FileHandle(forWritingTo: localURL)
+            defer { try? out.close() }
+            let source = SFTPFileHandle(try await channel.openFile(filePath: remotePath, flags: .read))
+            do {
+                var offset: UInt64 = 0
+                while true {
+                    try Task.checkCancellation()
+                    let chunk = try await source.read(offset: offset, length: openChunkSize)
+                    if chunk.isEmpty { break }
+                    try out.write(contentsOf: chunk)
+                    offset += UInt64(chunk.count)
+                    onProgress?(Int64(offset))
+                }
+                try await source.close()
+            } catch {
+                try? await source.close()
+                throw error
+            }
+        } catch {
+            try? fm.removeItem(at: localURL)
+            if error is CancellationError { throw error }
+            if let error = error as? SFTPError { throw error }
+            throw SFTPError.io("download failed: \(error)")
+        }
+    }
+
     /// Streams a local file to the remote path chunk by chunk.
     public func upload(_ localURL: URL, to remotePath: String) async throws {
         let input: FileHandle
