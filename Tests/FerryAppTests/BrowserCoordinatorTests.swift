@@ -24,7 +24,7 @@ import Testing
             PaneViewModel(pool: pool, favorites: { [] }, recents: recents, cache: cache)
         }
         return BrowserCoordinator(left: pane(), right: pane(), pool: pool, recents: recents,
-                                  transfer: TransferEngine { _ in .skip })
+                                  transfer: TransferEngine { _ in .skip }, downloads: DownloadMonitor())
     }
 
     @Test func focusToggleRoutesOpen() async throws {

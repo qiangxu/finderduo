@@ -163,13 +163,14 @@ public final class AppModel: ObservableObject {
         self.finder = FinderSync(query: finderQuery, recents: recents)
 
         let favoritesClosure: () -> [Favorite] = { holder.value }
+        let downloads = DownloadMonitor()
         func makePane() -> PaneViewModel {
             PaneViewModel(source: .local, pool: pool, favorites: favoritesClosure,
-                          recents: recents, cache: cache)
+                          recents: recents, cache: cache, downloads: downloads)
         }
         self.coordinator = BrowserCoordinator(
             left: makePane(), right: makePane(), pool: pool, recents: recents,
-            transfer: transfer, conflicts: conflicts)
+            transfer: transfer, conflicts: conflicts, downloads: downloads)
         progressRelay.coordinator = coordinator
 
         // Publish the loaded favorites (after all stored properties are initialized).

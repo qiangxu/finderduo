@@ -6,11 +6,13 @@ import SwiftUI
 struct DualPaneView: View {
     @ObservedObject var coordinator: BrowserCoordinator
     @ObservedObject private var conflicts: ConflictPrompter
+    @ObservedObject private var downloads: DownloadMonitor
     @State private var confirmingDelete = false
 
     init(coordinator: BrowserCoordinator) {
         self.coordinator = coordinator
         self.conflicts = coordinator.conflicts
+        self.downloads = coordinator.downloads
     }
 
     var body: some View {
@@ -33,6 +35,9 @@ struct DualPaneView: View {
             }
             if let progress = coordinator.transferProgress {
                 transferBar(progress)
+            }
+            if !downloads.items.isEmpty {
+                downloadsBar
             }
         }
         .confirmationDialog(
@@ -95,6 +100,53 @@ struct DualPaneView: View {
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
         .background(.bar)
+    }
+
+    /// A bottom status bar listing in-flight open-to-view downloads: each a name,
+    /// a progress bar, bytes, and a cancel button. Scrolls once more than a few
+    /// run at once, so many concurrent downloads never grow the bar unbounded.
+    private var downloadsBar: some View {
+        ScrollView(.vertical, showsIndicators: downloads.items.count > 3) {
+            VStack(spacing: 4) {
+                ForEach(downloads.items) { item in
+                    HStack(spacing: 8) {
+                        Image(systemName: "arrow.down.circle").foregroundStyle(.secondary)
+                        Text(item.name).font(.caption).lineLimit(1).truncationMode(.middle)
+                        if item.total > 0 {
+                            ProgressView(value: Double(item.completed),
+                                         total: Double(max(item.total, item.completed)))
+                                .frame(width: 120)
+                            Text(Self.percent(item)).font(.caption2).monospacedDigit()
+                                .foregroundStyle(.secondary)
+                        } else {
+                            ProgressView().controlSize(.small)
+                        }
+                        Spacer(minLength: 4)
+                        Text(Self.sizeText(item)).font(.caption2).monospacedDigit()
+                            .foregroundStyle(.secondary)
+                        Button { downloads.cancel(item.id) } label: {
+                            Image(systemName: "xmark.circle.fill")
+                        }
+                        .buttonStyle(.plain).foregroundStyle(.secondary).help("取消下载")
+                    }
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+        }
+        .frame(maxHeight: downloads.items.count > 3 ? 92 : nil)
+        .background(.bar)
+    }
+
+    private static func percent(_ item: DownloadMonitor.Item) -> String {
+        guard item.total > 0 else { return "" }
+        return "\(Int(min(1, Double(item.completed) / Double(item.total)) * 100))%"
+    }
+
+    private static func sizeText(_ item: DownloadMonitor.Item) -> String {
+        let done = ByteCountFormatter.string(fromByteCount: item.completed, countStyle: .file)
+        guard item.total > 0 else { return done }
+        return "\(done) / \(ByteCountFormatter.string(fromByteCount: item.total, countStyle: .file))"
     }
 
     private func pane(_ side: PaneSide, _ model: PaneViewModel) -> some View {

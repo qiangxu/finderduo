@@ -60,16 +60,20 @@ public final class BrowserCoordinator: ObservableObject {
     public let recents: RecentsStore
     public let transfer: TransferEngine
     public let conflicts: ConflictPrompter
+    /// In-flight open-to-view downloads, shown in the bottom status bar.
+    public let downloads: DownloadMonitor
 
     public init(left: PaneViewModel, right: PaneViewModel, pool: ConnectionPool,
                 recents: RecentsStore, transfer: TransferEngine,
-                conflicts: ConflictPrompter = ConflictPrompter()) {
+                conflicts: ConflictPrompter = ConflictPrompter(),
+                downloads: DownloadMonitor) {
         self.conflicts = conflicts
         self.left = left
         self.right = right
         self.pool = pool
         self.recents = recents
         self.transfer = transfer
+        self.downloads = downloads
     }
 
     public func pane(_ side: PaneSide) -> PaneViewModel {

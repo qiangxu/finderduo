@@ -20,7 +20,7 @@ public struct WorkspaceFileOpener: FileOpening {
 /// to the opener. View-only; no write-back.
 public struct FileOpenCoordinator: Sendable {
     private let host: String
-    private let download: @Sendable (_ remotePath: String, _ to: URL) async throws -> Void
+    private let download: @Sendable (_ remotePath: String, _ to: URL, _ onProgress: @Sendable (Int64) -> Void) async throws -> Void
     private let cache: CachePaths
     private let opener: FileOpening
 
@@ -28,7 +28,9 @@ public struct FileOpenCoordinator: Sendable {
         self.host = session.host
         // Open-to-view downloads run on their own SFTP channel so a large file
         // never blocks browsing or another open on the main channel.
-        self.download = { path, url in try await session.downloadIsolated(path, to: url) }
+        self.download = { path, url, onProgress in
+            try await session.downloadIsolated(path, to: url, onProgress: onProgress)
+        }
         self.cache = cache
         self.opener = opener
     }
@@ -36,7 +38,7 @@ public struct FileOpenCoordinator: Sendable {
     /// Streams the file through any `FileSource` (chunked `openRead`). `host` keys the cache.
     public init(source: FileSource, host: String, cache: CachePaths, opener: FileOpening = WorkspaceFileOpener()) {
         self.host = host
-        self.download = { path, url in
+        self.download = { path, url, onProgress in
             let handle = try await source.openRead(path)
             do {
                 FileManager.default.createFile(atPath: url.path, contents: nil)
@@ -48,6 +50,7 @@ public struct FileOpenCoordinator: Sendable {
                     if chunk.isEmpty { break }
                     try out.write(contentsOf: chunk)
                     offset += UInt64(chunk.count)
+                    onProgress(Int64(offset))
                 }
             } catch {
                 try? await handle.close()
@@ -59,7 +62,9 @@ public struct FileOpenCoordinator: Sendable {
         self.opener = opener
     }
 
-    public func open(_ entry: RemoteEntry) async throws {
+    public func open(
+        _ entry: RemoteEntry, onProgress: @escaping @Sendable (Int64) -> Void = { _ in }
+    ) async throws {
         let fm = FileManager.default
         let url = cache.cacheURL(
             host: host, remotePath: entry.path, mtime: entry.modified, size: entry.size
@@ -71,7 +76,7 @@ public struct FileOpenCoordinator: Sendable {
             // so a file at `url` is always complete.
             let part = dir.appendingPathComponent(".\(UUID().uuidString).part")
             do {
-                try await download(entry.path, part)
+                try await download(entry.path, part, onProgress)
                 if fm.fileExists(atPath: url.path) {
                     // A concurrent open finished first; keep its copy.
                     try? fm.removeItem(at: part)

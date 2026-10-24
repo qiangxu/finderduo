@@ -372,7 +372,7 @@ public actor SFTPSession: FileSource {
     /// written so far.
     public func downloadIsolated(
         _ remotePath: String, to localURL: URL,
-        onProgress: (@Sendable (Int64) -> Void)? = nil
+        onProgress: @Sendable (Int64) -> Void = { _ in }
     ) async throws {
         let channel: SFTPClient
         do { channel = try await client.openSFTP() }
@@ -391,7 +391,7 @@ public actor SFTPSession: FileSource {
     /// Removes the partial file on any failure (including cancellation).
     private static func streamToFile(
         channel: SFTPClient, remotePath: String, localURL: URL,
-        onProgress: (@Sendable (Int64) -> Void)?
+        onProgress: @Sendable (Int64) -> Void
     ) async throws {
         let fm = FileManager.default
         guard fm.createFile(atPath: localURL.path, contents: nil) else {
@@ -409,7 +409,7 @@ public actor SFTPSession: FileSource {
                     if chunk.isEmpty { break }
                     try out.write(contentsOf: chunk)
                     offset += UInt64(chunk.count)
-                    onProgress?(Int64(offset))
+                    onProgress(Int64(offset))
                 }
                 try await source.close()
             } catch {

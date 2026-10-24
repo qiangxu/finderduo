@@ -21,6 +21,7 @@ public final class PaneViewModel: ObservableObject {
     private let cache: CachePaths
     private let opener: FileOpening
     private let now: () -> Date
+    private let downloads: DownloadMonitor?
 
     public init(
         source: SourceRef = .local,
@@ -29,6 +30,7 @@ public final class PaneViewModel: ObservableObject {
         recents: RecentsStore,
         cache: CachePaths,
         opener: FileOpening = WorkspaceFileOpener(),
+        downloads: DownloadMonitor? = nil,
         now: @escaping () -> Date = Date.init
     ) {
         self.source = source
@@ -37,6 +39,7 @@ public final class PaneViewModel: ObservableObject {
         self.recents = recents
         self.cache = cache
         self.opener = opener
+        self.downloads = downloads
         self.now = now
     }
 
@@ -115,12 +118,29 @@ public final class PaneViewModel: ObservableObject {
             // so opening a file never blocks browsing or other opens.
             let coordinator = (fs as? SFTPSession).map { FileOpenCoordinator(session: $0, cache: cache, opener: opener) }
                 ?? FileOpenCoordinator(source: fs, host: host, cache: cache, opener: opener)
-            do {
-                try await coordinator.open(entry)
-            } catch {
-                guard myGeneration == generation else { return }
-                errorMessage = describe(error)
+            // Run the open (which downloads to cache for files not yet cached) in
+            // a cancellable task, and report progress to the status bar. A cached
+            // open fires no progress, so it never shows a row.
+            let downloadID = UUID()
+            let name = entry.name
+            let total = entry.size
+            let monitor = downloads
+            let task = Task<Void, Error> {
+                try await coordinator.open(entry, onProgress: { bytes in
+                    Task { @MainActor in
+                        monitor?.report(id: downloadID, name: name, total: total, completed: bytes)
+                    }
+                })
             }
+            monitor?.setCancel(downloadID) { task.cancel() }
+            do {
+                try await task.value
+            } catch is CancellationError {
+                // User cancelled from the status bar; nothing to report.
+            } catch {
+                if myGeneration == generation { errorMessage = describe(error) }
+            }
+            monitor?.finish(downloadID)
         }
     }
 
