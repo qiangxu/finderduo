@@ -18,6 +18,11 @@ struct FerryRootApp: App {
         WindowGroup("FinderDuo") {
             RootView(model: model)
         }
+        .commands {
+            CommandGroup(after: .pasteboard) {
+                Button("清空缓存") { model.clearCache() }
+            }
+        }
     }
 }
 

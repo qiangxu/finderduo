@@ -87,7 +87,11 @@ public struct FileOpenCoordinator: Sendable {
                 try? fm.removeItem(at: part)
                 throw error
             }
+            // A download grew the cache: evict least-recently-used entries if over the cap.
+            cache.enforceLimit()
         }
+        // Mark this entry as just used so LRU eviction keeps frequently-opened files.
+        try? fm.setAttributes([.modificationDate: Date()], ofItemAtPath: url.path)
         opener.open(url: url)
     }
 }

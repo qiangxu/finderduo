@@ -79,6 +79,7 @@ public final class AppModel: ObservableObject {
     public let recents: RecentsStore
     public let transfer: TransferEngine
     public let finder: FinderSync
+    public let cachePaths: CachePaths
     public let conflicts: ConflictPrompter
     public let coordinator: BrowserCoordinator
 
@@ -146,6 +147,7 @@ public final class AppModel: ObservableObject {
         self.pool = pool
 
         let cache = CachePaths(root: cacheURL)
+        self.cachePaths = cache
 
         // R13-1: one shared ConflictPrompter drives both the engine's resolveConflict callback
         // and the dialog the coordinator/DualPaneView observe. Without this the overwrite dialog
@@ -186,6 +188,15 @@ public final class AppModel: ObservableObject {
         didLandDefaultPanes = true
         await coordinator.left.open(source: .local, path: nil)
         await coordinator.right.open(source: .local, path: nil)
+        // Trim an over-cap cache in the background so a big leftover cache from a
+        // previous run doesn't sit around; never blocks the UI.
+        let cache = cachePaths
+        Task.detached(priority: .utility) { cache.enforceLimit() }
+    }
+
+    /// Empties the open-to-view cache (every downloaded copy).
+    public func clearCache() {
+        cachePaths.clear()
     }
 
     public func reload() {
