@@ -85,12 +85,15 @@ struct PaneView: View {
                 if pane.source == .local {
                     TableRow(e).draggable(
                         LocalRowItem(url: URL(fileURLWithPath: e.path), payload: panePayload(for: e)))
+                } else if let cached = pane.cachedFileURL(for: e) {
+                    // A remote file already opened (cached) drags out as its real
+                    // local copy — synchronous, so no main-thread hang.
+                    TableRow(e).draggable(LocalRowItem(url: cached, payload: panePayload(for: e)))
                 } else {
-                    // Remote: payload only (pane-to-pane). Dragging a remote file
-                    // OUT to another app would need an async file materialization,
-                    // which blocks the drag's main-thread pasteboard fulfillment and
-                    // hangs the UI — to be done later via an AppKit file promise
-                    // fulfilled off the main thread.
+                    // Un-opened remote file: payload only (pane-to-pane). Streaming
+                    // it during the drag would block the main-thread pasteboard
+                    // fulfillment and hang the UI; a proper AppKit file promise
+                    // (fulfilled off the main thread) is the route for that.
                     TableRow(e).draggable(panePayload(for: e))
                 }
             }

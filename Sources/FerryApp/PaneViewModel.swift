@@ -148,6 +148,17 @@ public final class PaneViewModel: ObservableObject {
         errorMessage = nil
     }
 
+    /// The local cache URL for a remote entry if it has already been opened
+    /// (downloaded), else nil. A cached remote file can be dragged out to another
+    /// app as this real local file; an un-opened one cannot (streaming it during
+    /// the drag would block the main thread).
+    public func cachedFileURL(for entry: RemoteEntry) -> URL? {
+        guard case .favorite(let id) = source else { return nil }
+        let host = favorites().first(where: { $0.id == id })?.host ?? id.uuidString
+        let url = cache.cacheURL(host: host, remotePath: entry.path, mtime: entry.modified, size: entry.size)
+        return FileManager.default.fileExists(atPath: url.path) ? url : nil
+    }
+
     private func record(_ path: String) {
         _ = try? recents.upsert(source: source, path: path, origin: .ferry, now: now())
     }
