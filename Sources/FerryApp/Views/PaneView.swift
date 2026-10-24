@@ -77,11 +77,22 @@ struct PaneView: View {
             .width(90)
         } rows: {
             ForEach(sortedEntries) { e in
-                // Drag via SwiftUI's Transferable (not a classic NSItemProvider):
-                // a Table's .dropDestination only receives Transferable-sourced
-                // drags, so both ends must speak the same PaneDragPayload type.
-                TableRow(e).draggable(
-                    PaneDragPayload(side: side == .left ? "left" : "right", paths: [e.path]))
+                // Drag via SwiftUI's Transferable (a Table's .dropDestination only
+                // receives Transferable-sourced drags). A local row exports its
+                // real file URL (accepted by Finder / WeChat); a remote row
+                // streams a temp copy on demand. Both also carry the pane payload
+                // for the in-app drop.
+                if pane.source == .local {
+                    TableRow(e).draggable(
+                        LocalRowItem(url: URL(fileURLWithPath: e.path), payload: panePayload(for: e)))
+                } else {
+                    // Remote: payload only (pane-to-pane). Dragging a remote file
+                    // OUT to another app would need an async file materialization,
+                    // which blocks the drag's main-thread pasteboard fulfillment and
+                    // hangs the UI — to be done later via an AppKit file promise
+                    // fulfilled off the main thread.
+                    TableRow(e).draggable(panePayload(for: e))
+                }
             }
         }
         // Inset style: content is slightly inset from the pane edges and the
@@ -107,54 +118,11 @@ struct PaneView: View {
 
     // MARK: Drag and drop
 
-    /// Drag source for one row, carrying the real file URL (local) or a lazily
-    /// fulfilled file promise (remote) for dragging OUT to Finder / other apps.
-    ///
-    /// Temporarily unwired: rows now drag via `.draggable(PaneDragPayload)` so the
-    /// Table's `.dropDestination` receives them (a classic NSItemProvider drag does
-    /// not bridge to SwiftUI's Transferable drop). Retained to restore external
-    /// drag-out via a unified Transferable (payload + file representation).
-    private func dragProvider(for entry: RemoteEntry) -> NSItemProvider {
-        let paths = [entry.path]
-        let isLocal = pane.source == .local
-        let provider: NSItemProvider
-        if isLocal {
-            provider = NSItemProvider(contentsOf: URL(fileURLWithPath: entry.path)) ?? NSItemProvider()
-        } else {
-            provider = NSItemProvider()
-            if !entry.resolvedIsDirectory {
-                let delegate = RemoteFilePromiseDelegate(
-                    name: entry.name, path: entry.path,
-                    sourceProvider: { [pool = coordinator.pool, ref = pane.source] in try await pool.source(for: ref) })
-                let type = UTType(filenameExtension: (entry.name as NSString).pathExtension) ?? .data
-                provider.registerFileRepresentation(
-                    forTypeIdentifier: type.identifier, fileOptions: [], visibility: .all
-                ) { completion in
-                    Task {
-                        do {
-                            let dir = try FerryDragTemp.makeItemDirectory()
-                            let url = dir.appendingPathComponent(delegate.name)
-                            try await RemoteFilePromiseDelegate.write(
-                                path: delegate.path, from: try await delegate.sourceProvider(), to: url)
-                            completion(url, false, nil)
-                        } catch {
-                            completion(nil, false, error)
-                        }
-                    }
-                    return nil
-                }
-            }
-        }
-        provider.suggestedName = entry.name
-        let payload = PaneDragPayload(side: side == .left ? "left" : "right", paths: paths)
-        if let data = try? JSONEncoder().encode(payload) {
-            provider.registerDataRepresentation(forTypeIdentifier: PaneDragPayload.type.identifier, visibility: .all) {
-                $0(data, nil)
-                return nil
-            }
-        }
-        return provider
+    /// The in-app pane-to-pane payload for one row.
+    private func panePayload(for entry: RemoteEntry) -> PaneDragPayload {
+        PaneDragPayload(side: side == .left ? "left" : "right", paths: [entry.path])
     }
+
 
     /// Handles a pane-to-pane drop (the `.dropDestination` already decoded the
     /// payloads). A drop onto the originating pane is ignored.

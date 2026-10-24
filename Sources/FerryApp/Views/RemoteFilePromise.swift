@@ -88,6 +88,26 @@ struct PaneDragPayload: Codable, Transferable {
     }
 }
 
+/// What a dragged LOCAL row offers. Two representations in one drag: inside the
+/// app it is a `PaneDragPayload` (pane-to-pane move/copy); to Finder / WeChat /
+/// any other app it is the real file URL — exported as a plain `public.file-url`
+/// (via the URL proxy), which external apps accept, not a SwiftUI file promise.
+struct LocalRowItem: Transferable {
+    let url: URL
+    let payload: PaneDragPayload
+
+    static var transferRepresentation: some TransferRepresentation {
+        DataRepresentation(contentType: PaneDragPayload.type) { item in
+            try JSONEncoder().encode(item.payload)
+        } importing: { data in
+            LocalRowItem(
+                url: URL(fileURLWithPath: "/"),
+                payload: try JSONDecoder().decode(PaneDragPayload.self, from: data))
+        }
+        ProxyRepresentation { (item: LocalRowItem) in item.url }
+    }
+}
+
 /// A single fixed scratch directory for remote drag-outs. Files are written into a per-drag
 /// subdirectory so names never collide, and the whole tree is swept at app launch (R14-1) —
 /// macOS gives us no "drop finished" callback, so a fixed, sweepable root is how these temp
