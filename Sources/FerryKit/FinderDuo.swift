@@ -1,3 +1,3 @@
-public enum Ferry {
-    public static let name = "Ferry"
+public enum FinderDuo {
+    public static let name = "FinderDuo"
 }

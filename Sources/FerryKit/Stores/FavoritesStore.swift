@@ -8,7 +8,7 @@ public struct FavoritesStore {
         self.fileURL = fileURL
     }
 
-    /// `~/Library/Application Support/Ferry/favorites.json`.
+    /// `~/Library/Application Support/FinderDuo/favorites.json`.
     public static func defaultFileURL() throws -> URL {
         let support = try FileManager.default.url(
             for: .applicationSupportDirectory,
@@ -17,7 +17,7 @@ public struct FavoritesStore {
             create: true
         )
         return support
-            .appendingPathComponent("Ferry", isDirectory: true)
+            .appendingPathComponent("FinderDuo", isDirectory: true)
             .appendingPathComponent("favorites.json")
     }
 

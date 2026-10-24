@@ -51,7 +51,25 @@ private final class ProgressRelay: @unchecked Sendable {
 
 @MainActor
 public final class AppModel: ObservableObject {
-    nonisolated public static let keychainService = "com.ferry.sftp"
+    nonisolated public static let keychainService = "com.finderduo.sftp"
+
+    /// One-time rename migration: the app's data used to live under a "Ferry"
+    /// directory; move it to "FinderDuo" so a renamed build inherits favorites,
+    /// recents and known_hosts. A no-op once migrated (or on a fresh install),
+    /// since it only acts when the old dir exists and the new one does not.
+    nonisolated public static func migrateLegacyDataIfNeeded() {
+        let fm = FileManager.default
+        func move(in base: FileManager.SearchPathDirectory) {
+            guard let root = try? fm.url(for: base, in: .userDomainMask, appropriateFor: nil, create: false)
+            else { return }
+            let old = root.appendingPathComponent("Ferry", isDirectory: true)
+            let new = root.appendingPathComponent("FinderDuo", isDirectory: true)
+            guard fm.fileExists(atPath: old.path), !fm.fileExists(atPath: new.path) else { return }
+            try? fm.moveItem(at: old, to: new)
+        }
+        move(in: .applicationSupportDirectory)
+        move(in: .cachesDirectory)
+    }
 
     public let prompter: HostKeyPrompter
     public let credentials: CredentialStore
@@ -75,6 +93,7 @@ public final class AppModel: ObservableObject {
     private var didLandDefaultPanes = false
 
     public convenience init() {
+        AppModel.migrateLegacyDataIfNeeded()
         self.init(
             favoritesURL: nil, recentsURL: nil, knownHostsURL: nil, cacheRoot: nil,
             keychainService: AppModel.keychainService, finderQuery: AppleScriptFinderQuery())
@@ -94,7 +113,7 @@ public final class AppModel: ObservableObject {
         let favURL = favoritesURL ?? (try? FavoritesStore.defaultFileURL()) ?? support.appendingPathComponent("favorites.json")
         let recURL = recentsURL ?? (try? RecentsStore.defaultFileURL()) ?? support.appendingPathComponent("recents.json")
         let khURL = knownHostsURL ?? (try? KnownHostsStore.defaultFileURL()) ?? support.appendingPathComponent("known_hosts")
-        let cacheURL = cacheRoot ?? (try? CachePaths.defaultRoot()) ?? support.appendingPathComponent("FerryCache")
+        let cacheURL = cacheRoot ?? (try? CachePaths.defaultRoot()) ?? support.appendingPathComponent("FinderDuoCache")
 
         let prompter = HostKeyPrompter()
         self.prompter = prompter

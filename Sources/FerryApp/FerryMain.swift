@@ -15,7 +15,7 @@ struct FerryRootApp: App {
     }
 
     var body: some Scene {
-        WindowGroup("Ferry") {
+        WindowGroup("FinderDuo") {
             RootView(model: model)
         }
     }

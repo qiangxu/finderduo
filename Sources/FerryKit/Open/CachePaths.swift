@@ -12,11 +12,11 @@ public struct CachePaths: Sendable {
         self.root = root
     }
 
-    /// `Caches/Ferry/` inside the user's caches directory.
+    /// `Caches/FinderDuo/` inside the user's caches directory.
     public static func defaultRoot() throws -> URL {
         try FileManager.default
             .url(for: .cachesDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
-            .appendingPathComponent("Ferry", isDirectory: true)
+            .appendingPathComponent("FinderDuo", isDirectory: true)
     }
 
     public func cacheURL(host: String, remotePath: String, mtime: Date, size: Int64) -> URL {

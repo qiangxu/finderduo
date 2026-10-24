@@ -41,8 +41,8 @@ private let mtime = Date(timeIntervalSince1970: 1_700_000_000)
     #expect(url.path.hasPrefix(root.path + "/"))
 }
 
-@Test func defaultRootIsFerryUnderCaches() throws {
+@Test func defaultRootIsFinderDuoUnderCaches() throws {
     let root = try CachePaths.defaultRoot()
-    #expect(root.lastPathComponent == "Ferry")
+    #expect(root.lastPathComponent == "FinderDuo")
     #expect(root.deletingLastPathComponent().lastPathComponent == "Caches")
 }

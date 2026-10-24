@@ -20,7 +20,7 @@ let package = Package(
             dependencies: ["FerryKit"]
         ),
         .executableTarget(
-            name: "Ferry",
+            name: "FinderDuo",
             dependencies: ["FerryApp"]
         ),
         .testTarget(

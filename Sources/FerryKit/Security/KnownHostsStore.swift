@@ -14,11 +14,11 @@ public struct KnownHostsStore: Sendable {
         self.fileURL = fileURL
     }
 
-    /// `~/Library/Application Support/Ferry/known_hosts`.
+    /// `~/Library/Application Support/FinderDuo/known_hosts`.
     public static func defaultFileURL() throws -> URL {
         let support = try FileManager.default.url(
             for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
-        return support.appendingPathComponent("Ferry", isDirectory: true)
+        return support.appendingPathComponent("FinderDuo", isDirectory: true)
             .appendingPathComponent("known_hosts")
     }
 

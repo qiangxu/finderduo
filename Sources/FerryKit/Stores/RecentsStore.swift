@@ -11,7 +11,7 @@ public struct RecentsStore {
         self.fileURL = fileURL
     }
 
-    /// `~/Library/Application Support/Ferry/recents.json`.
+    /// `~/Library/Application Support/FinderDuo/recents.json`.
     public static func defaultFileURL() throws -> URL {
         let support = try FileManager.default.url(
             for: .applicationSupportDirectory,
@@ -20,7 +20,7 @@ public struct RecentsStore {
             create: true
         )
         return support
-            .appendingPathComponent("Ferry", isDirectory: true)
+            .appendingPathComponent("FinderDuo", isDirectory: true)
             .appendingPathComponent("recents.json")
     }
 
