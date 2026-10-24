@@ -1,4 +1,5 @@
 import AppKit
+import CoreTransferable
 import FerryKit
 import Foundation
 import UniformTypeIdentifiers
@@ -73,11 +74,18 @@ final class RemoteFilePromiseDelegate: NSObject, NSFilePromiseProviderDelegate {
 }
 
 /// Wire format for pane-to-pane drags inside the app.
-struct PaneDragPayload: Codable {
+struct PaneDragPayload: Codable, Transferable {
     let side: String
     let paths: [String]
 
     static let type = UTType(exportedAs: "com.ferry.pane-items", conformingTo: .data)
+
+    // Transferable lets a SwiftUI Table accept these via `.dropDestination(for:)`,
+    // the drop API a Table actually honors (a plain `.onDrop` never fires over the
+    // NSTableView-backed body). JSON matches what the drag source registers.
+    static var transferRepresentation: some TransferRepresentation {
+        CodableRepresentation(contentType: Self.type)
+    }
 }
 
 /// A single fixed scratch directory for remote drag-outs. Files are written into a per-drag

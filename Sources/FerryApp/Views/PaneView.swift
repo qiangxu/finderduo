@@ -23,16 +23,21 @@ struct PaneView: View {
         VStack(spacing: 0) {
             pathBar
             Divider()
+            // A Table is backed by an NSTableView that consumes drags over its
+            // body, so a plain .onDrop never fires when the drop lands on the file
+            // list. `.dropDestination(for:)` is the drop API a Table honors, and it
+            // covers the whole list area. Paired with the row's .draggable, both
+            // ends speak PaneDragPayload, so the payload decodes on drop.
             table
+                .dropDestination(for: PaneDragPayload.self) { payloads, _ in
+                    handlePaneDrop(payloads)
+                } isTargeted: { dropTargeted = $0 }
         }
         .simultaneousGesture(TapGesture().onEnded { coordinator.focused = side })
         .onChange(of: pane.selection) { _, new in
             if !new.isEmpty { coordinator.focused = side }
         }
-        .onDrop(of: [.fileURL, PaneDragPayload.type], isTargeted: $dropTargeted) { providers in
-            handleDrop(providers)
-        }
-        .overlay { if dropTargeted { RoundedRectangle(cornerRadius: 4).stroke(Color.accentColor, lineWidth: 2) } }
+        .overlay { if dropTargeted { RoundedRectangle(cornerRadius: 4).stroke(Color.accentColor, lineWidth: 2).allowsHitTesting(false) } }
         .confirmationDialog(
             "删除 \(pane.selection.count) 项？", isPresented: $confirmingDelete, titleVisibility: .visible
         ) {
@@ -72,9 +77,17 @@ struct PaneView: View {
             .width(90)
         } rows: {
             ForEach(sortedEntries) { e in
-                TableRow(e).itemProvider { dragProvider(for: e) }
+                // Drag via SwiftUI's Transferable (not a classic NSItemProvider):
+                // a Table's .dropDestination only receives Transferable-sourced
+                // drags, so both ends must speak the same PaneDragPayload type.
+                TableRow(e).draggable(
+                    PaneDragPayload(side: side == .left ? "left" : "right", paths: [e.path]))
             }
         }
+        // Inset style: content is slightly inset from the pane edges and the
+        // selected row is drawn as a rounded-corner highlight instead of a
+        // full-bleed square bar (matches the panel's rounded corners).
+        .tableStyle(.inset)
         .contextMenu(forSelectionType: String.self) { ids in
             Button("新建文件夹") { newFolder() }
             Button("重命名") { beginRename(ids.first ?? pane.selection.first) }
@@ -94,9 +107,13 @@ struct PaneView: View {
 
     // MARK: Drag and drop
 
-    /// Drag source for one row. Always carries the in-app payload (pane to pane). Local items also
-    /// carry the real file URL; remote items register a lazily fulfilled file (streamed on drop,
-    /// never downloaded at drag start).
+    /// Drag source for one row, carrying the real file URL (local) or a lazily
+    /// fulfilled file promise (remote) for dragging OUT to Finder / other apps.
+    ///
+    /// Temporarily unwired: rows now drag via `.draggable(PaneDragPayload)` so the
+    /// Table's `.dropDestination` receives them (a classic NSItemProvider drag does
+    /// not bridge to SwiftUI's Transferable drop). Retained to restore external
+    /// drag-out via a unified Transferable (payload + file representation).
     private func dragProvider(for entry: RemoteEntry) -> NSItemProvider {
         let paths = [entry.path]
         let isLocal = pane.source == .local
@@ -131,7 +148,7 @@ struct PaneView: View {
         provider.suggestedName = entry.name
         let payload = PaneDragPayload(side: side == .left ? "left" : "right", paths: paths)
         if let data = try? JSONEncoder().encode(payload) {
-            provider.registerDataRepresentation(forTypeIdentifier: PaneDragPayload.type.identifier, visibility: .ownProcess) {
+            provider.registerDataRepresentation(forTypeIdentifier: PaneDragPayload.type.identifier, visibility: .all) {
                 $0(data, nil)
                 return nil
             }
@@ -139,54 +156,29 @@ struct PaneView: View {
         return provider
     }
 
-    private func handleDrop(_ providers: [NSItemProvider]) -> Bool {
-        let move = NSEvent.modifierFlags.contains(.command)
+    /// Handles a pane-to-pane drop (the `.dropDestination` already decoded the
+    /// payloads). A drop onto the originating pane is ignored.
+    ///
+    /// Finder-like intent: dragging within the same source (local→local, or the
+    /// same remote host) moves; dragging across sources (upload/download) copies.
+    /// Command forces move, Option forces copy.
+    private func handlePaneDrop(_ payloads: [PaneDragPayload]) -> Bool {
         let target = side
+        var from: PaneSide?
+        var paths: [String] = []
+        for payload in payloads {
+            from = payload.side == "left" ? .left : .right
+            paths += payload.paths
+        }
+        guard let from, from != target, !paths.isEmpty else { return false }
+        let sameSource = coordinator.pane(from).source == coordinator.pane(target).source
+        let flags = NSEvent.modifierFlags
+        let move = flags.contains(.command) ? true : (flags.contains(.option) ? false : sameSource)
         let coordinator = coordinator
-        let paneTypeID = PaneDragPayload.type.identifier
-        let paneProviders = providers.filter { $0.hasItemConformingToTypeIdentifier(paneTypeID) }
-        let fileProviders = providers.filter { $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) }
-        guard !paneProviders.isEmpty || !fileProviders.isEmpty else { return false }
         Task { @MainActor in
-            if !paneProviders.isEmpty {
-                // Pane to pane: default copy, command = move.
-                var from: PaneSide?
-                var paths: [String] = []
-                for p in paneProviders {
-                    guard let data = await Self.loadData(p, type: paneTypeID),
-                          let payload = try? JSONDecoder().decode(PaneDragPayload.self, from: data) else { continue }
-                    from = payload.side == "left" ? .left : .right
-                    paths += payload.paths
-                }
-                guard let from, from != target, !paths.isEmpty else { return }
-                await coordinator.transferDropped(items: paths, from: from, externalURLs: [], to: target, move: move)
-            } else {
-                // External drag-in from Finder or another app: always copy (upload into a remote pane).
-                var urls: [URL] = []
-                for p in fileProviders {
-                    if let url = await Self.loadFileURL(p) { urls.append(url) }
-                }
-                guard !urls.isEmpty else { return }
-                await coordinator.transferDropped(items: [], from: nil, externalURLs: urls, to: target, move: false)
-            }
+            await coordinator.transferDropped(items: paths, from: from, externalURLs: [], to: target, move: move)
         }
         return true
-    }
-
-    private static func loadData(_ p: NSItemProvider, type: String) async -> Data? {
-        await withCheckedContinuation { cont in
-            p.loadDataRepresentation(forTypeIdentifier: type) { data, _ in cont.resume(returning: data) }
-        }
-    }
-
-    private static func loadFileURL(_ p: NSItemProvider) async -> URL? {
-        await withCheckedContinuation { cont in
-            p.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
-                if let url = item as? URL { cont.resume(returning: url) }
-                else if let data = item as? Data { cont.resume(returning: URL(dataRepresentation: data, relativeTo: nil)) }
-                else { cont.resume(returning: nil) }
-            }
-        }
     }
 
     private var pathBar: some View {

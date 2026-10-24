@@ -6,6 +6,7 @@ import SwiftUI
 struct DualPaneView: View {
     @ObservedObject var coordinator: BrowserCoordinator
     @ObservedObject private var conflicts: ConflictPrompter
+    @State private var confirmingDelete = false
 
     init(coordinator: BrowserCoordinator) {
         self.coordinator = coordinator
@@ -44,6 +45,31 @@ struct DualPaneView: View {
             Button("两者都留") { conflicts.resolve(.keepBoth) }
         } message: {
             Text(conflicts.pendingPath ?? "")
+        }
+        // Finder-style ⌘⌫ deletes the focused pane's selection (local → Trash,
+        // remote → rm). A zero-size button carries the shortcut without taking
+        // layout or intercepting clicks.
+        .background {
+            Button("") {
+                if !coordinator.focusedPane.selection.isEmpty { confirmingDelete = true }
+            }
+            .keyboardShortcut(.delete, modifiers: .command)
+            .frame(width: 0, height: 0)
+            .opacity(0)
+            .accessibilityHidden(true)
+        }
+        .confirmationDialog(
+            "删除 \(coordinator.focusedPane.selection.count) 项？",
+            isPresented: $confirmingDelete, titleVisibility: .visible
+        ) {
+            Button("删除", role: .destructive) {
+                Task { await coordinator.deleteSelectedInFocused() }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text(coordinator.focusedPane.source == .local
+                 ? "文件会移到废纸篓，可从废纸篓恢复。"
+                 : "远程删除无法撤销。")
         }
     }
 
