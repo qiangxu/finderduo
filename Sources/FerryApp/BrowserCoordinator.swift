@@ -63,6 +63,14 @@ public final class BrowserCoordinator: ObservableObject {
     /// In-flight open-to-view downloads, shown in the bottom status bar.
     public let downloads: DownloadMonitor
 
+    /// The rows currently being dragged inside the app, set when a drag starts.
+    /// The in-app drop reads this rather than decoding the drag payload: an
+    /// NSItemProvider drag (needed so remote files can be dragged OUT to other
+    /// apps via a background-fulfilled file promise) does not bridge to SwiftUI's
+    /// `.dropDestination` decoding, but the drop action still fires on the
+    /// pane-items type — which only our own drags carry.
+    public var draggedItems: (from: PaneSide, paths: [String])?
+
     public init(left: PaneViewModel, right: PaneViewModel, pool: ConnectionPool,
                 recents: RecentsStore, transfer: TransferEngine,
                 conflicts: ConflictPrompter = ConflictPrompter(),

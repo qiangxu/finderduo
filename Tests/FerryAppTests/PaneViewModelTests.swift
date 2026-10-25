@@ -119,6 +119,31 @@ import Testing
         await f.server.stop()
     }
 
+    @Test func cachedLocalURLGivenOnlyAfterRemoteFileIsOpened() async throws {
+        let f = try await makeFixture()
+        await f.pane.open(source: .favorite(f.favorite.id), path: nil)
+        let file = try #require(f.pane.entries.first { $0.name == "a.txt" })
+        // Not opened yet: nothing cached, so there is no local copy to drag out.
+        #expect(f.pane.cachedLocalURL(for: file) == nil)
+        // A directory is never a draggable file.
+        let link = try #require(f.pane.entries.first { $0.name == "link" })
+        #expect(f.pane.cachedLocalURL(for: link) == nil)
+        // Opening downloads it into the cache; now the drag hands over that copy.
+        await f.pane.openEntry(file)
+        let opened = try #require(f.opened.urls.first)
+        #expect(f.pane.cachedLocalURL(for: file) == opened)
+        await f.server.stop()
+    }
+
+    @Test func cachedLocalURLNilForLocalPane() async throws {
+        let f = try await makeFixture()
+        await f.pane.open(source: .local, path: f.root.path)
+        let file = try #require(f.pane.entries.first { $0.name == "a.txt" })
+        // A local row drags out via its own path, not the cache.
+        #expect(f.pane.cachedLocalURL(for: file) == nil)
+        await f.server.stop()
+    }
+
     @Test func localSourceOpensFileInPlace() async throws {
         let f = try await makeFixture()
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ferry-pane-local-\(UUID().uuidString)")

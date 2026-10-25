@@ -144,20 +144,22 @@ public final class PaneViewModel: ObservableObject {
         }
     }
 
+    /// The local cached copy of a remote file, if the file has been opened before
+    /// (open-to-view downloads into this content-addressed cache). Returns nil for
+    /// a local pane, a directory, or a remote file not yet cached. Dragging a file
+    /// out to another app needs a concrete local URL, so this is what a remote
+    /// drag-out hands over — a file you've opened drags out, one you haven't does not.
+    public func cachedLocalURL(for entry: RemoteEntry) -> URL? {
+        guard case .favorite(let id) = source, !entry.resolvedIsDirectory else { return nil }
+        guard let host = favorites().first(where: { $0.id == id })?.host else { return nil }
+        let url = cache.cacheURL(host: host, remotePath: entry.path, mtime: entry.modified, size: entry.size)
+        return FileManager.default.fileExists(atPath: url.path) ? url : nil
+    }
+
     public func dismissError() {
         errorMessage = nil
     }
 
-    /// The local cache URL for a remote entry if it has already been opened
-    /// (downloaded), else nil. A cached remote file can be dragged out to another
-    /// app as this real local file; an un-opened one cannot (streaming it during
-    /// the drag would block the main thread).
-    public func cachedFileURL(for entry: RemoteEntry) -> URL? {
-        guard case .favorite(let id) = source else { return nil }
-        let host = favorites().first(where: { $0.id == id })?.host ?? id.uuidString
-        let url = cache.cacheURL(host: host, remotePath: entry.path, mtime: entry.modified, size: entry.size)
-        return FileManager.default.fileExists(atPath: url.path) ? url : nil
-    }
 
     private func record(_ path: String) {
         _ = try? recents.upsert(source: source, path: path, origin: .ferry, now: now())

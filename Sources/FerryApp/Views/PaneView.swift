@@ -29,8 +29,8 @@ struct PaneView: View {
             // covers the whole list area. Paired with the row's .draggable, both
             // ends speak PaneDragPayload, so the payload decodes on drop.
             table
-                .dropDestination(for: PaneDragPayload.self) { payloads, _ in
-                    handlePaneDrop(payloads)
+                .dropDestination(for: PaneDragPayload.self) { _, _ in
+                    handlePaneDrop()
                 } isTargeted: { dropTargeted = $0 }
         }
         .simultaneousGesture(TapGesture().onEnded { coordinator.focused = side })
@@ -77,25 +77,11 @@ struct PaneView: View {
             .width(90)
         } rows: {
             ForEach(sortedEntries) { e in
-                // Drag via SwiftUI's Transferable (a Table's .dropDestination only
-                // receives Transferable-sourced drags). A local row exports its
-                // real file URL (accepted by Finder / WeChat); a remote row
-                // streams a temp copy on demand. Both also carry the pane payload
-                // for the in-app drop.
-                if pane.source == .local {
-                    TableRow(e).draggable(
-                        LocalRowItem(url: URL(fileURLWithPath: e.path), payload: panePayload(for: e)))
-                } else if let cached = pane.cachedFileURL(for: e) {
-                    // A remote file already opened (cached) drags out as its real
-                    // local copy — synchronous, so no main-thread hang.
-                    TableRow(e).draggable(LocalRowItem(url: cached, payload: panePayload(for: e)))
-                } else {
-                    // Un-opened remote file: payload only (pane-to-pane). Streaming
-                    // it during the drag would block the main-thread pasteboard
-                    // fulfillment and hang the UI; a proper AppKit file promise
-                    // (fulfilled off the main thread) is the route for that.
-                    TableRow(e).draggable(panePayload(for: e))
-                }
+                // Drag via a classic NSItemProvider: a local row carries its real
+                // file URL, a remote row a file promise streamed on a background
+                // queue (so a remote drag-out never blocks the main thread). Both
+                // also carry the pane-items type, which makes the in-app drop fire.
+                TableRow(e).itemProvider { makeProvider(for: e) }
             }
         }
         // Inset style: content is slightly inset from the pane edges and the
@@ -121,27 +107,46 @@ struct PaneView: View {
 
     // MARK: Drag and drop
 
-    /// The in-app pane-to-pane payload for one row.
-    private func panePayload(for entry: RemoteEntry) -> PaneDragPayload {
-        PaneDragPayload(side: side == .left ? "left" : "right", paths: [entry.path])
+    /// The drag source for one row, plus the pane-items type so the in-app drop
+    /// fires. Dragging a file OUT to another app needs a concrete local file URL
+    /// (external drop targets don't pull a lazily-promised file vended through a
+    /// SwiftUI Table): a local row carries its own path, and a remote row carries
+    /// its cached copy only if the file has been opened before. An uncached remote
+    /// file still drags inside the app (that reads shared state), just not out.
+    /// Records the drag in shared state for the in-app drop to read (the provider's
+    /// custom data doesn't survive SwiftUI's drop decoding, so the drop uses this).
+    private func makeProvider(for entry: RemoteEntry) -> NSItemProvider {
+        coordinator.draggedItems = (from: side, paths: [entry.path])
+        let fileURL: URL? = pane.source == .local
+            ? URL(fileURLWithPath: entry.path)
+            : pane.cachedLocalURL(for: entry)
+        let provider = fileURL.flatMap { NSItemProvider(contentsOf: $0) } ?? NSItemProvider()
+        provider.suggestedName = entry.name
+        // Carry the pane-items type so `.dropDestination(for: PaneDragPayload)`
+        // targets and fires on this drag (its data isn't read — see handlePaneDrop).
+        let payload = PaneDragPayload(side: side == .left ? "left" : "right", paths: [entry.path])
+        if let data = try? JSONEncoder().encode(payload) {
+            provider.registerDataRepresentation(
+                forTypeIdentifier: PaneDragPayload.type.identifier, visibility: .all
+            ) { $0(data, nil); return nil }
+        }
+        return provider
     }
 
-
-    /// Handles a pane-to-pane drop (the `.dropDestination` already decoded the
-    /// payloads). A drop onto the originating pane is ignored.
+    /// Handles a pane-to-pane drop. The dragged rows come from shared state (set
+    /// at drag start); this fires only for an in-app drag (external drags carry no
+    /// pane-items type). A drop onto the originating pane is ignored.
     ///
     /// Finder-like intent: dragging within the same source (local→local, or the
     /// same remote host) moves; dragging across sources (upload/download) copies.
     /// Command forces move, Option forces copy.
-    private func handlePaneDrop(_ payloads: [PaneDragPayload]) -> Bool {
+    private func handlePaneDrop() -> Bool {
         let target = side
-        var from: PaneSide?
-        var paths: [String] = []
-        for payload in payloads {
-            from = payload.side == "left" ? .left : .right
-            paths += payload.paths
-        }
-        guard let from, from != target, !paths.isEmpty else { return false }
+        guard let dragged = coordinator.draggedItems, dragged.from != target, !dragged.paths.isEmpty
+        else { return false }
+        coordinator.draggedItems = nil
+        let from = dragged.from
+        let paths = dragged.paths
         let sameSource = coordinator.pane(from).source == coordinator.pane(target).source
         let flags = NSEvent.modifierFlags
         let move = flags.contains(.command) ? true : (flags.contains(.option) ? false : sameSource)

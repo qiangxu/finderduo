@@ -124,9 +124,6 @@ public final class AppModel: ObservableObject {
         let recents = RecentsStore(fileURL: recURL)
         self.recents = recents
 
-        // Sweep any leftover drag-out temp files from a previous run (R14-1).
-        FerryDragTemp.sweep()
-
         let knownHosts = KnownHostsStore(fileURL: khURL)
         let confirmHostKey: @Sendable (_ host: String, _ port: Int, _ fingerprint: String) async -> Bool = {
             host, port, fingerprint in await prompter.ask(host: host, port: port, fingerprint: fingerprint)
