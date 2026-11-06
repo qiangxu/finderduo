@@ -47,6 +47,7 @@ struct PaneView: View {
                 coordinator.focused = side
                 Task { await coordinator.deleteSelectedInFocused() }
             }
+            .keyboardShortcut(.defaultAction)  // Enter confirms; Escape cancels.
             Button("取消", role: .cancel) {}
         } message: {
             Text("此操作无法撤销。")
@@ -54,6 +55,7 @@ struct PaneView: View {
         .alert("重命名", isPresented: $renaming) {
             TextField("新名称", text: $renameText)
             Button("好") { commitRename() }
+                .keyboardShortcut(.defaultAction)  // Enter commits the rename.
             Button("取消", role: .cancel) {}
         } message: {
             Text(renameProblem ?? "")

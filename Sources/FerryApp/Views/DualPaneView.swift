@@ -70,6 +70,7 @@ struct DualPaneView: View {
             Button("删除", role: .destructive) {
                 Task { await coordinator.deleteSelectedInFocused() }
             }
+            .keyboardShortcut(.defaultAction)  // Enter confirms; Escape cancels via the .cancel role.
             Button("取消", role: .cancel) {}
         } message: {
             Text(coordinator.focusedPane.source == .local
