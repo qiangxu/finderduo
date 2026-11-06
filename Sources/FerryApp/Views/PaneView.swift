@@ -29,9 +29,11 @@ struct PaneView: View {
             // covers the whole list area. Paired with the row's .draggable, both
             // ends speak PaneDragPayload, so the payload decodes on drop.
             table
-                .dropDestination(for: PaneDragPayload.self) { _, _ in
-                    handlePaneDrop()
-                } isTargeted: { dropTargeted = $0 }
+                .dropDestination(for: PaneDropItem.self) { items, _ in
+                    handleDrop(items)
+                } isTargeted: { t in
+                    dropTargeted = t
+                }
         }
         .simultaneousGesture(TapGesture().onEnded { coordinator.focused = side })
         .onChange(of: pane.selection) { _, new in
@@ -133,6 +135,36 @@ struct PaneView: View {
         return provider
     }
 
+    /// Routes a drop to either the in-app pane transfer or an external file
+    /// import — discriminating by what actually dropped, not by the shared drag
+    /// state. That state can be left stale by a cancelled or same-pane in-app
+    /// drag, and a stale value must never keep hijacking external drops (the bug
+    /// that made Finder / WeChat drags silently fail). An external file drag
+    /// decodes to real `.external` file URLs and never carries the pane-items
+    /// type; an in-app pane drag decodes to nothing through a Table and is
+    /// recognized by the shared state in `handlePaneDrop`.
+    private func handleDrop(_ items: [PaneDropItem]) -> Bool {
+        let urls: [URL] = items.compactMap {
+            if case .external(let url) = $0, url.isFileURL { return url }
+            return nil
+        }
+        // No external files: this is (or should be) an in-app pane drag.
+        if urls.isEmpty { return handlePaneDrop() }
+        // External files: drop any stale in-app state so a later pane drag starts
+        // clean, then copy the files into this pane (a remote pane uploads them).
+        coordinator.draggedItems = nil
+        let target = side
+        let coordinator = coordinator
+        Task { @MainActor in
+            // External files COPY in (Finder's cross-app convention); the source
+            // is the local filesystem, the destination this pane. `from: nil`
+            // tells the coordinator these are external URLs.
+            await coordinator.transferDropped(
+                items: [], from: nil, externalURLs: urls, to: target, move: false)
+        }
+        return true
+    }
+
     /// Handles a pane-to-pane drop. The dragged rows come from shared state (set
     /// at drag start); this fires only for an in-app drag (external drags carry no
     /// pane-items type). A drop onto the originating pane is ignored.
@@ -142,9 +174,12 @@ struct PaneView: View {
     /// Command forces move, Option forces copy.
     private func handlePaneDrop() -> Bool {
         let target = side
-        guard let dragged = coordinator.draggedItems, dragged.from != target, !dragged.paths.isEmpty
-        else { return false }
+        guard let dragged = coordinator.draggedItems else { return false }
+        // Consume the shared state regardless of outcome, so a drop onto the
+        // originating pane (or an empty payload) can't leave it stale to misroute
+        // the next drop.
         coordinator.draggedItems = nil
+        guard dragged.from != target, !dragged.paths.isEmpty else { return false }
         let from = dragged.from
         let paths = dragged.paths
         let sameSource = coordinator.pane(from).source == coordinator.pane(target).source
