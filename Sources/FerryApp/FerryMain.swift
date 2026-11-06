@@ -1,7 +1,9 @@
 import AppKit
+import FerryKit
 import SwiftUI
 
 struct FerryRootApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @StateObject private var model = AppModel()
 
     init() {
@@ -15,14 +17,55 @@ struct FerryRootApp: App {
     }
 
     var body: some Scene {
-        WindowGroup("FinderDuo") {
-            RootView(model: model)
+        WindowGroup(id: "main") {
+            MainWindow(model: model)
         }
         .commands {
             CommandGroup(after: .pasteboard) {
                 Button("清空缓存") { model.clearCache() }
             }
         }
+
+        // Menu bar presence: FinderDuo is a keystroke (or click) away even when
+        // its window is closed. It keeps its Dock icon too — not a hidden
+        // menu-bar-only app — so it can also sit next to Finder in the Dock.
+        MenuBarExtra("FinderDuo", systemImage: "square.lefthalf.filled") {
+            MenuBarContent(model: model)
+        }
+    }
+}
+
+/// The window's content, plus the one-time wiring of the shared front/open
+/// actions (openWindow is a view-environment action, so it is captured here).
+struct MainWindow: View {
+    @ObservedObject var model: AppModel
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some View {
+        RootView(model: model)
+            .onAppear {
+                // openWindow refocuses the window (or makes a new one if closed);
+                // openLocalPath points the focused pane at a folder.
+                AppFront.shared.openWindow = { openWindow(id: "main") }
+                AppFront.shared.openLocalPath = { path in
+                    Task { await model.coordinator.openInFocusedPane(source: .local, path: path) }
+                }
+            }
+    }
+}
+
+/// The menu shown from the menu bar icon.
+struct MenuBarContent: View {
+    @ObservedObject var model: AppModel
+    @State private var launchAtLogin = LoginItem.isEnabled
+
+    var body: some View {
+        Button("打开 FinderDuo") { AppFront.shared.show() }
+        Toggle("开机自启", isOn: $launchAtLogin)
+            .onChange(of: launchAtLogin) { _, on in LoginItem.setEnabled(on) }
+        Button("清空缓存") { model.clearCache() }
+        Divider()
+        Button("退出 FinderDuo") { NSApp.terminate(nil) }
     }
 }
 

@@ -34,6 +34,26 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
   <key>NSPrincipalClass</key><string>NSApplication</string>
   <key>CFBundleSupportedPlatforms</key><array><string>MacOSX</string></array>
   <key>NSAppleEventsUsageDescription</key><string>FinderDuo 读取 Finder 最前窗口的目录，同步到最近访问。</string>
+  <!-- Appear in Finder's "打开方式" for folders as an alternate (not default) handler. -->
+  <key>CFBundleDocumentTypes</key>
+  <array>
+    <dict>
+      <key>CFBundleTypeName</key><string>Folder</string>
+      <key>CFBundleTypeRole</key><string>Viewer</string>
+      <key>LSHandlerRank</key><string>Alternate</string>
+      <key>LSItemContentTypes</key><array><string>public.folder</string></array>
+    </dict>
+  </array>
+  <!-- Right-click a folder → Services → "用 FinderDuo 打开". -->
+  <key>NSServices</key>
+  <array>
+    <dict>
+      <key>NSMenuItem</key><dict><key>default</key><string>用 FinderDuo 打开</string></dict>
+      <key>NSMessage</key><string>openWithFinderDuo</string>
+      <key>NSPortName</key><string>FinderDuo</string>
+      <key>NSSendFileTypes</key><array><string>public.folder</string></array>
+    </dict>
+  </array>
   <key>UTExportedTypeDeclarations</key>
   <array>
     <dict>
