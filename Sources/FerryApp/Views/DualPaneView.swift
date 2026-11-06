@@ -45,9 +45,14 @@ struct DualPaneView: View {
             isPresented: Binding(get: { conflicts.pendingPath != nil }, set: { if !$0 { conflicts.resolve(.skip) } }),
             titleVisibility: .visible
         ) {
+            // Each action has an "全部" twin that applies the same choice to every
+            // remaining conflict in this transfer, so a large merge needs one tap.
             Button("跳过") { conflicts.resolve(.skip) }
             Button("替换", role: .destructive) { conflicts.resolve(.replace) }
             Button("两者都留") { conflicts.resolve(.keepBoth) }
+            Button("全部跳过") { conflicts.resolve(.skip, applyToAll: true) }
+            Button("全部替换", role: .destructive) { conflicts.resolve(.replace, applyToAll: true) }
+            Button("全部都留") { conflicts.resolve(.keepBoth, applyToAll: true) }
         } message: {
             Text(conflicts.pendingPath ?? "")
         }

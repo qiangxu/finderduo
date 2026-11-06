@@ -160,6 +160,71 @@ import Testing
         #expect(try read(dstDir + "/a copy.txt") == "NEW")      // new copy added
     }
 
+    // MARK: - Identical-file merge (silent skip)
+
+    /// Counts how many times the conflict callback fires.
+    private final class ConflictCounter: @unchecked Sendable {
+        private let lock = NSLock()
+        private var _count = 0
+        var count: Int { lock.lock(); defer { lock.unlock() }; return _count }
+        func bump() { lock.lock(); _count += 1; lock.unlock() }
+    }
+
+    /// Writes `content` to `path` and stamps it with `date` so two copies can be
+    /// made byte-identical (same size) and time-identical (same mtime).
+    private func writeStamped(_ content: String, to path: String, mtime: Date) throws {
+        try write(content, to: path)
+        try FileManager.default.setAttributes([.modificationDate: mtime], ofItemAtPath: path)
+    }
+
+    @Test func identicalFileMergesWithoutPrompting() async throws {
+        let srcDir = try makeTempDir()
+        let dstDir = try makeTempDir()
+        let fm = FileManager.default
+        try fm.createDirectory(atPath: srcDir + "/foo", withIntermediateDirectories: false)
+        try fm.createDirectory(atPath: dstDir + "/foo", withIntermediateDirectories: false)
+        let when = Date(timeIntervalSince1970: 1_600_000_000)
+        try writeStamped("SAME", to: srcDir + "/foo/a.txt", mtime: when)
+        try writeStamped("SAME", to: dstDir + "/foo/a.txt", mtime: when)
+        // A differing sibling still prompts, proving only identical files are skipped.
+        try writeStamped("NEW", to: srcDir + "/foo/b.txt", mtime: when)
+        try writeStamped("OLD", to: dstDir + "/foo/b.txt", mtime: when.addingTimeInterval(5))
+
+        let calls = ConflictCounter()
+        let engine = TransferEngine { _ in calls.bump(); return .skip }
+        try await engine.run(TransferRequest(
+            kind: .copy, items: [srcDir + "/foo"],
+            source: LocalFileSource(), destination: LocalFileSource(),
+            destinationDir: dstDir))
+
+        #expect(calls.count == 1)                           // only b.txt asked
+        #expect(try read(dstDir + "/foo/a.txt") == "SAME")
+        #expect(try read(dstDir + "/foo/b.txt") == "OLD")   // skipped
+    }
+
+    @Test func identicalFileMoveDropsRedundantSource() async throws {
+        let srcDir = try makeTempDir()
+        let dstDir = try makeTempDir()
+        let fm = FileManager.default
+        try fm.createDirectory(atPath: srcDir + "/foo", withIntermediateDirectories: false)
+        try fm.createDirectory(atPath: dstDir + "/foo", withIntermediateDirectories: false)
+        let when = Date(timeIntervalSince1970: 1_600_000_000)
+        try writeStamped("SAME", to: srcDir + "/foo/a.txt", mtime: when)
+        try writeStamped("SAME", to: dstDir + "/foo/a.txt", mtime: when)
+
+        let calls = ConflictCounter()
+        let engine = TransferEngine { _ in calls.bump(); return .skip }
+        try await engine.run(TransferRequest(
+            kind: .move, items: [srcDir + "/foo"],
+            source: LocalFileSource(), destination: LocalFileSource(),
+            destinationDir: dstDir))
+
+        #expect(calls.count == 0)                           // never asked
+        #expect(try read(dstDir + "/foo/a.txt") == "SAME")  // destination keeps its copy
+        #expect(!exists(srcDir + "/foo/a.txt"))             // redundant source removed
+        #expect(!exists(srcDir + "/foo"))                   // emptied source dir removed
+    }
+
     // MARK: - Move
 
     @Test func crossSourceMoveDeletesSourceOnlyAfterSuccess() async throws {

@@ -365,7 +365,7 @@ public actor TransferEngine {
             } else {
                 let copied = try await copyLeafFile(
                     name: entry.name, from: entry.path, on: srcSource,
-                    intoDir: destPath, on: destSource)
+                    intoDir: destPath, on: destSource, sourceEntry: entry)
                 if deletingSource && copied {
                     try await srcSource.remove(entry.path, isDirectory: false)
                 }
@@ -401,12 +401,20 @@ public actor TransferEngine {
     // MARK: - Leaf-file copy (collision handling)
 
     /// Copies one leaf file into `destDir`, resolving a name collision via
-    /// `resolveConflict`. Returns whether bytes were actually written (false
-    /// only for `.skip`), so a move knows whether it may delete the source.
+    /// `resolveConflict`. Returns whether the source may be deleted by a move:
+    /// true when the bytes are now at the destination (copied, or already there
+    /// as an identical copy), false only for `.skip`.
+    ///
+    /// `sourceEntry`, when known (the recursive directory-merge path), lets an
+    /// already-identical collision — same size and same modification time — skip
+    /// silently with no prompt. Merging a folder into another copy of itself is
+    /// mostly identical files, so this removes the bulk of the conflict dialogs;
+    /// on a move the redundant source is still dropped, completing the merge.
     @discardableResult
     private func copyLeafFile(
         name: String, from srcPath: String, on srcSource: FileSource,
-        intoDir destDir: String, on destSource: FileSource
+        intoDir destDir: String, on destSource: FileSource,
+        sourceEntry: RemoteEntry? = nil
     ) async throws -> Bool {
         let existing = try await destSource.list(destDir)
         guard let match = existing.first(where: { $0.name == name }) else {
@@ -414,6 +422,15 @@ public actor TransferEngine {
             try await streamCopyAtomic(
                 from: srcPath, on: srcSource, to: Self.join(destDir, name),
                 replacing: nil, on: destSource)
+            return true
+        }
+
+        // Identical file already at the destination: no prompt, no copy. The
+        // destination holds the same bytes, so a move may still drop the source.
+        if let sourceEntry, !match.resolvedIsDirectory,
+           sourceEntry.size == match.size, sourceEntry.modified == match.modified {
+            completedBytes += Int(match.size)
+            report(currentItem: srcPath)
             return true
         }
 

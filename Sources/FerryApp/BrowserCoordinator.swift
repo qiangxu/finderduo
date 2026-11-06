@@ -11,11 +11,22 @@ public enum PaneSide: Sendable, Equatable {
 public final class ConflictPrompter: ObservableObject {
     @Published public private(set) var pendingPath: String?
     private var continuation: CheckedContinuation<ConflictResolution, Never>?
+    /// A choice the user asked to apply to every remaining conflict in the
+    /// current transfer. While set, `ask` answers with it instead of prompting.
+    private var batchResolution: ConflictResolution?
 
     nonisolated public init() {}
 
+    /// Clears any "apply to all" choice. Call at the start of each transfer so
+    /// one batch's decision never silently carries into the next.
+    public func beginBatch() {
+        batchResolution = nil
+    }
+
     /// Pass as `TransferEngine(resolveConflict: { await prompter.ask($0) })`.
     public func ask(_ destPath: String) async -> ConflictResolution {
+        // The user chose to apply one decision to the whole batch: answer at once.
+        if let batchResolution { return batchResolution }
         // A second ask while one is pending (shouldn't happen, jobs are serial) skips.
         if continuation != nil { return .skip }
         return await withCheckedContinuation { c in
@@ -24,7 +35,10 @@ public final class ConflictPrompter: ObservableObject {
         }
     }
 
-    public func resolve(_ resolution: ConflictResolution) {
+    /// Answers the pending prompt. With `applyToAll`, the same answer is reused
+    /// for every later conflict in this transfer without prompting again.
+    public func resolve(_ resolution: ConflictResolution, applyToAll: Bool = false) {
+        if applyToAll { batchResolution = resolution }
         let c = continuation
         continuation = nil
         pendingPath = nil
@@ -103,6 +117,7 @@ public final class BrowserCoordinator: ObservableObject {
         let paths = items + externalURLs.map(\.path)
         guard !paths.isEmpty else { return }
         lastError = nil
+        conflicts.beginBatch()
         isTransferring = true
         transferProgress = TransferProgress(completedBytes: 0, totalBytes: 0, currentItem: "")
         defer {
