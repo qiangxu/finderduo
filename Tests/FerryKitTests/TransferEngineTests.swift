@@ -24,6 +24,13 @@ import Testing
         FileManager.default.fileExists(atPath: path)
     }
 
+    /// The file's inode (system file number). A rename preserves it; a
+    /// copy-then-delete allocates a new one, so this distinguishes the two.
+    private func inode(of path: String) throws -> UInt64 {
+        let attrs = try FileManager.default.attributesOfItem(atPath: path)
+        return (attrs[.systemFileNumber] as? NSNumber)?.uint64Value ?? 0
+    }
+
     /// An engine whose conflict callback always answers the same way.
     private func engine(_ resolution: ConflictResolution = .skip) -> TransferEngine {
         TransferEngine { _ in resolution }
@@ -191,6 +198,44 @@ import Testing
         #expect(failingDest.writeCount >= 2)  // we really reached the 2nd write
     }
 
+    @Test func localSameVolumeMoveRenamesInsteadOfCopying() async throws {
+        // Two separate LocalFileSource values on the same volume: the move must
+        // be one atomic rename, not a byte copy of the whole file then a delete.
+        // Proven by the inode surviving (a copy would allocate a new one) — the
+        // reason a multi-GB .utm should move in a blink, not a long copy.
+        let srcDir = try makeTempDir()
+        let dstDir = try makeTempDir()
+        try write("vm-image", to: srcDir + "/win.utm")
+        let before = try inode(of: srcDir + "/win.utm")
+
+        try await engine().run(TransferRequest(
+            kind: .move, items: [srcDir + "/win.utm"],
+            source: LocalFileSource(), destination: LocalFileSource(),
+            destinationDir: dstDir))
+
+        #expect(!exists(srcDir + "/win.utm"))                   // source gone
+        #expect(try read(dstDir + "/win.utm") == "vm-image")    // target present
+        #expect(try inode(of: dstDir + "/win.utm") == before)   // same inode => rename
+    }
+
+    @Test func localMoveWithCollisionStillResolvesInsteadOfRenaming() async throws {
+        // The rename fast path only applies when the destination name is free.
+        // A collision must still fall through to the conflict path (here .replace),
+        // not throw and not silently skip.
+        let srcDir = try makeTempDir()
+        let dstDir = try makeTempDir()
+        try write("NEW", to: srcDir + "/a.txt")
+        try write("OLD", to: dstDir + "/a.txt")
+
+        try await engine(.replace).run(TransferRequest(
+            kind: .move, items: [srcDir + "/a.txt"],
+            source: LocalFileSource(), destination: LocalFileSource(),
+            destinationDir: dstDir))
+
+        #expect(try read(dstDir + "/a.txt") == "NEW")   // replaced via conflict path
+        #expect(!exists(srcDir + "/a.txt"))             // source gone
+    }
+
     @Test func sameSourceMoveUsesRenameWithoutByteCopy() async throws {
         let spy = RenameSpy()
         try await engine().run(TransferRequest(
@@ -205,9 +250,12 @@ import Testing
     }
 
     @Test func directoryMovePreservesChildTheCopySkipped() async throws {
-        // A move must never delete more than it copied. The source is listed
-        // with hidden files filtered out, so `.secret` is never copied; the
-        // move must leave it where it is, not blanket-remove the whole tree.
+        // A streamed move (copy-then-delete) must never delete more than it
+        // copied. The source is listed with hidden files filtered out, so
+        // `.secret` is never copied; the move must leave it where it is, not
+        // blanket-remove the whole tree. The destination is a non-local source
+        // wrapper, so this exercises the streamed path and not the local
+        // same-volume atomic-rename fast path (covered separately below).
         let srcDir = try makeTempDir()
         let dstDir = try makeTempDir()
         let fm = FileManager.default
@@ -217,7 +265,8 @@ import Testing
 
         try await engine().run(TransferRequest(
             kind: .move, items: [srcDir + "/foo"],
-            source: LocalFileSource(showHidden: false), destination: LocalFileSource(),
+            source: LocalFileSource(showHidden: false),
+            destination: LocalPassThroughSource(),
             destinationDir: dstDir))
 
         // The copied child moved; the un-copied child SURVIVES at the source.
@@ -225,6 +274,30 @@ import Testing
         #expect(!exists(srcDir + "/foo/visible.txt"))
         #expect(try read(srcDir + "/foo/.secret") == "secret")  // not destroyed
         #expect(exists(srcDir + "/foo"))                        // dir preserved (rmdir failed)
+    }
+
+    @Test func localSameVolumeDirectoryMoveRelocatesWholeBundle() async throws {
+        // A local same-volume move of a directory (e.g. a .utm bundle) is one
+        // atomic rename of the whole tree — hidden children included, nothing
+        // stranded in a half-emptied source. Proven by the directory keeping its
+        // inode and a hidden child riding along, not being left behind.
+        let srcDir = try makeTempDir()
+        let dstDir = try makeTempDir()
+        let fm = FileManager.default
+        try fm.createDirectory(atPath: srcDir + "/vm.utm", withIntermediateDirectories: false)
+        try write("disk", to: srcDir + "/vm.utm/data.img")
+        try write("cfg", to: srcDir + "/vm.utm/.config")
+        let before = try inode(of: srcDir + "/vm.utm")
+
+        try await engine().run(TransferRequest(
+            kind: .move, items: [srcDir + "/vm.utm"],
+            source: LocalFileSource(showHidden: false), destination: LocalFileSource(),
+            destinationDir: dstDir))
+
+        #expect(!exists(srcDir + "/vm.utm"))                       // source gone entirely
+        #expect(try read(dstDir + "/vm.utm/data.img") == "disk")
+        #expect(try read(dstDir + "/vm.utm/.config") == "cfg")     // hidden child came along
+        #expect(try inode(of: dstDir + "/vm.utm") == before)       // same inode => rename
     }
 
     @Test func replaceCopyThrowingPartwayLeavesOriginalIntact() async throws {
@@ -394,6 +467,27 @@ private final class FailOnSecondWriteSource: FileSource, @unchecked Sendable {
         func write(_ data: Data, at offset: UInt64) async throws { try parent.noteWrite() }
         func close() async throws {}
     }
+}
+
+/// A `FileSource` that forwards every call to a real local backing directory but
+/// is NOT itself a `LocalFileSource`, so the engine's local same-volume
+/// atomic-rename fast path (which requires both endpoints to be `LocalFileSource`)
+/// does not apply and the streamed copy-then-delete path runs instead.
+private final class LocalPassThroughSource: FileSource, @unchecked Sendable {
+    private let backing = LocalFileSource()
+    func list(_ path: String) async throws -> [RemoteEntry] { try await backing.list(path) }
+    func homeDirectory() async throws -> String { try await backing.homeDirectory() }
+    func makeDirectory(_ path: String) async throws { try await backing.makeDirectory(path) }
+    func remove(_ path: String, isDirectory: Bool) async throws {
+        try await backing.remove(path, isDirectory: isDirectory)
+    }
+    func removeEmptyDirectory(_ path: String) async throws {
+        try await backing.removeEmptyDirectory(path)
+    }
+    func rename(_ from: String, to: String) async throws { try await backing.rename(from, to: to) }
+    func fileSize(_ path: String) async throws -> Int64 { try await backing.fileSize(path) }
+    func openRead(_ path: String) async throws -> FileReadHandle { try await backing.openRead(path) }
+    func openWrite(_ path: String) async throws -> FileWriteHandle { try await backing.openWrite(path) }
 }
 
 /// A `FileSource` that records calls, used as BOTH source and destination so the

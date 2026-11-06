@@ -23,6 +23,10 @@ import Foundation
 ///   `rename` when the destination name is free; when the destination already
 ///   exists it falls back to the merge/conflict path (so a same-source move
 ///   into an existing same-name directory still merges).
+/// - A move between two *local* `FileSource`s on the same mounted volume is
+///   likewise one atomic `rename` when the destination path is free (no byte
+///   copy, inode preserved); a cross-volume local move, or a taken name, keeps
+///   the streamed copy-then-delete path.
 ///
 /// Byte copies are streamed chunk-by-chunk to a temp sibling and atomically
 /// swapped into place, so a mid-copy failure never damages a pre-existing
@@ -162,6 +166,25 @@ public actor TransferEngine {
                     inDir: req.destinationDir, on: req.source)
 
             case .move:
+                // A local move to the SAME volume is one atomic rename: no byte
+                // copy, no transient doubling of disk use, and the item keeps its
+                // inode. This is the fast path a value-type `LocalFileSource` never
+                // reached through `isSameSource` (reference identity), so a local
+                // move used to byte-copy then delete the source to Trash — slow and
+                // wasteful for a multi-GB file. Gated on the same mounted volume (a
+                // cross-volume local move keeps the streamed path below, which stays
+                // cancellable, reports progress, and Trashes the source) and a free
+                // destination path (`rename(2)` must not clobber; a taken name falls
+                // through to the conflict/merge path). A move onto the item's own
+                // location is a no-op.
+                if Self.localSameVolume(
+                    req.source, req.destination, itemPath: item, destDir: req.destinationDir) {
+                    if Self.samePath(item, destPath) { continue }
+                    if !FileManager.default.fileExists(atPath: destPath) {
+                        try await req.destination.rename(item, to: destPath)
+                        continue
+                    }
+                }
                 // Removal semantics: a symlink is treated as a non-directory so a
                 // move unlinks only the link, never recurse-deletes its target.
                 if try await removalIsDirectory(item, on: req.source) {
@@ -585,13 +608,33 @@ public actor TransferEngine {
 
     /// Two `FileSource`s are the "same source" only when they are the identical
     /// reference. Reference-type sources (e.g. one `SFTPSession` passed as both
-    /// endpoints) compare equal and take the `rename` fast path. `LocalFileSource`
-    /// is a value type, so boxing it yields a fresh object every time and this is
-    /// always false — two local sources are treated as separate and moved by
-    /// copy-then-delete-to-Trash, which is always safe. (A real "same local
-    /// filesystem" fast path would need an explicit identity on `FileSource`,
-    /// which is out of scope for this task.)
+    /// endpoints) compare equal and take the `moveSameSource` `rename` fast path.
+    /// `LocalFileSource` is a value type, so boxing it yields a fresh object every
+    /// time and this is always false — two local sources are never "the same
+    /// source" here. Their own same-volume rename fast path is `localSameVolume`
+    /// (used directly in the `.move` dispatch); everything else about two local
+    /// sources is moved by the always-safe copy-then-delete-to-Trash path.
     private static func isSameSource(_ a: FileSource, _ b: FileSource) -> Bool {
         (a as AnyObject) === (b as AnyObject)
+    }
+
+    /// Whether a move from `itemPath` into `destDir` can be one atomic
+    /// `rename(2)`: both endpoints are the local file system and the two paths
+    /// lie on the same mounted volume. A cross-volume local move returns false,
+    /// so it keeps the streamed copy-then-delete path (which `FileManager`'s own
+    /// cross-volume move would do anyway, but without progress, cancellation, or
+    /// Trashing the source).
+    private static func localSameVolume(
+        _ a: FileSource, _ b: FileSource, itemPath: String, destDir: String
+    ) -> Bool {
+        guard a is LocalFileSource, b is LocalFileSource else { return false }
+        let key: Set<URLResourceKey> = [.volumeIdentifierKey]
+        guard
+            let va = try? URL(fileURLWithPath: itemPath)
+                .resourceValues(forKeys: key).volumeIdentifier,
+            let vb = try? URL(fileURLWithPath: destDir)
+                .resourceValues(forKeys: key).volumeIdentifier
+        else { return false }
+        return (va as AnyObject).isEqual(vb)
     }
 }
