@@ -29,9 +29,23 @@ struct DualPaneView: View {
                 .padding(8)
                 .background(.red.opacity(0.15))
             }
-            HSplitView {
-                pane(.left, coordinator.left)
-                pane(.right, coordinator.right)
+            // Adaptive split: a wide window keeps the familiar left/right
+            // panes; a narrow one (where two side-by-side panes would each be
+            // crushed) stacks them top/bottom instead. GeometryReader fills the
+            // flexible middle region, so its width is the space actually left for
+            // the panes after the banner and bottom bars.
+            GeometryReader { geo in
+                if geo.size.width < Self.stackBelowWidth {
+                    VSplitView {
+                        pane(.left, coordinator.left, axis: .vertical)
+                        pane(.right, coordinator.right, axis: .vertical)
+                    }
+                } else {
+                    HSplitView {
+                        pane(.left, coordinator.left, axis: .horizontal)
+                        pane(.right, coordinator.right, axis: .horizontal)
+                    }
+                }
             }
             if let progress = coordinator.transferProgress {
                 transferBar(progress)
@@ -155,9 +169,21 @@ struct DualPaneView: View {
         return "\(done) / \(ByteCountFormatter.string(fromByteCount: item.total, countStyle: .file))"
     }
 
-    private func pane(_ side: PaneSide, _ model: PaneViewModel) -> some View {
+    /// Below this content width the panes stack top/bottom instead of
+    /// left/right. Set by readability, not by the bare minimum width: a
+    /// side-by-side pane should be wide enough to show all four columns (name,
+    /// size, modified date, kind) without the name and date truncating, which
+    /// needs roughly 450 per pane. Below ~900 the stacked layout gives each pane
+    /// the full window width so those columns fit.
+    private static let stackBelowWidth: CGFloat = 900
+
+    private func pane(_ side: PaneSide, _ model: PaneViewModel, axis: Axis) -> some View {
         PaneView(side: side, pane: model, coordinator: coordinator)
-            .frame(minWidth: 280)
+            // Horizontal: hold a floor width so a pane never collapses to a
+            // sliver. Vertical: drop that floor (it would force horizontal
+            // overflow on a narrow window) and hold a floor height instead.
+            .frame(minWidth: axis == .horizontal ? 280 : nil,
+                   minHeight: axis == .vertical ? 200 : nil)
             .overlay {
                 if coordinator.focused == side {
                     RoundedRectangle(cornerRadius: 4)
