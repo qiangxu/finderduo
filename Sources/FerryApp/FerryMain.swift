@@ -17,7 +17,12 @@ struct FerryRootApp: App {
     }
 
     var body: some Scene {
-        WindowGroup(id: "main") {
+        // A single unique window, not a WindowGroup: a WindowGroup lets macOS
+        // restore the last session's window AND instantiate its own initial
+        // one, so the app opened two windows every launch. `Window` is one
+        // instance that restoration can't duplicate; openWindow(id:) still
+        // brings it forward or recreates it when closed.
+        Window("FinderDuo", id: "main") {
             MainWindow(model: model)
         }
         .commands {
