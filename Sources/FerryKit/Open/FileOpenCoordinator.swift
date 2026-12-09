@@ -4,6 +4,14 @@ import Foundation
 /// Opens a local file with the user's default application.
 public protocol FileOpening: Sendable {
     func open(url: URL)
+    /// Opens a directory (given by filesystem path) in the system Finder.
+    func revealInFinder(path: String)
+}
+
+public extension FileOpening {
+    // Default so existing conformers (and test spies) that only open files
+    // keep compiling; the production opener overrides it.
+    func revealInFinder(path: String) {}
 }
 
 /// Production opener backed by `NSWorkspace`.
@@ -12,6 +20,14 @@ public struct WorkspaceFileOpener: FileOpening {
 
     public func open(url: URL) {
         NSWorkspace.shared.open(url)
+    }
+
+    public func revealInFinder(path: String) {
+        // The file-viewer API always targets Finder, even when FinderDuo is
+        // registered as a folder handler (so a plain NSWorkspace.open on a
+        // folder could reopen FinderDuo itself). A nil first argument opens a
+        // Finder window rooted at `path`, showing the folder's contents.
+        NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: path)
     }
 }
 

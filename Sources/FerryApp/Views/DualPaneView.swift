@@ -8,6 +8,7 @@ struct DualPaneView: View {
     @ObservedObject private var conflicts: ConflictPrompter
     @ObservedObject private var downloads: DownloadMonitor
     @State private var confirmingDelete = false
+    @State private var goToText = ""
 
     init(coordinator: BrowserCoordinator) {
         self.coordinator = coordinator
@@ -95,6 +96,29 @@ struct DualPaneView: View {
             Text(coordinator.focusedPane.source == .local
                  ? "文件会移到废纸篓，可从废纸篓恢复。"
                  : "远程删除无法撤销。")
+        }
+        // Finder-style ⌘⇧G "前往路径": type an absolute path and jump the focused
+        // pane there. A zero-size button carries the shortcut without taking layout.
+        .background {
+            Button("") { coordinator.goToPathPresented = true }
+                .keyboardShortcut("g", modifiers: [.command, .shift])
+                .frame(width: 0, height: 0)
+                .opacity(0)
+                .accessibilityHidden(true)
+        }
+        .alert("前往路径", isPresented: $coordinator.goToPathPresented) {
+            TextField("绝对路径，例如 /home/qiangxu/Projects", text: $goToText)
+            Button("前往") {
+                let path = goToText
+                goToText = ""
+                Task { await coordinator.goToPathInFocused(path) }
+            }
+            .keyboardShortcut(.defaultAction)  // Enter jumps.
+            Button("取消", role: .cancel) { goToText = "" }
+        } message: {
+            Text(coordinator.focused == .left
+                 ? "在左栏按当前源解析：目录直接打开，文件则定位并选中。"
+                 : "在右栏按当前源解析：目录直接打开，文件则定位并选中。")
         }
     }
 

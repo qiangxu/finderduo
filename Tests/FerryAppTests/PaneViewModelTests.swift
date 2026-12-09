@@ -8,8 +8,11 @@ import Testing
     private final class Opened: @unchecked Sendable, FileOpening {
         private let lock = NSLock()
         private var _urls: [URL] = []
+        private var _revealed: [String] = []
         var urls: [URL] { lock.lock(); defer { lock.unlock() }; return _urls }
+        var revealed: [String] { lock.lock(); defer { lock.unlock() }; return _revealed }
         func open(url: URL) { lock.lock(); _urls.append(url); lock.unlock() }
+        func revealInFinder(path: String) { lock.lock(); _revealed.append(path); lock.unlock() }
     }
 
     private struct Fixture {
@@ -141,6 +144,65 @@ import Testing
         let file = try #require(f.pane.entries.first { $0.name == "a.txt" })
         // A local row drags out via its own path, not the cache.
         #expect(f.pane.cachedLocalURL(for: file) == nil)
+        await f.server.stop()
+    }
+
+    @Test func goToPathOpensLocalDirectory() async throws {
+        let f = try await makeFixture()
+        await f.pane.open(source: .local, path: f.root.path)
+        await f.pane.goToPath(f.root.appendingPathComponent("sub").path)
+        #expect(f.pane.currentPath == f.root.appendingPathComponent("sub").path)
+        #expect(f.pane.entries.map(\.name).contains("b.txt"))
+        await f.server.stop()
+    }
+
+    @Test func goToPathRevealsLocalFileInItsFolder() async throws {
+        let f = try await makeFixture()
+        await f.pane.open(source: .local, path: f.root.appendingPathComponent("sub").path)
+        let file = f.root.appendingPathComponent("a.txt").path
+        await f.pane.goToPath(file)
+        // The file's folder opens and the file row is selected (revealed, not opened).
+        #expect(f.pane.currentPath == f.root.path)
+        #expect(f.pane.selection == [file])
+        #expect(f.opened.urls.isEmpty)
+        await f.server.stop()
+    }
+
+    @Test func goToPathSetsErrorForMissingPathAndStaysPut() async throws {
+        let f = try await makeFixture()
+        await f.pane.open(source: .local, path: f.root.path)
+        await f.pane.goToPath(f.root.appendingPathComponent("nope.txt").path)
+        #expect(f.pane.currentPath == f.root.path)
+        #expect(f.pane.errorMessage != nil)
+        await f.server.stop()
+    }
+
+    @Test func goToPathWorksOnRemoteSource() async throws {
+        let f = try await makeFixture()
+        await f.pane.open(source: .favorite(f.favorite.id), path: nil)
+        // A remote directory opens.
+        await f.pane.goToPath("/sub")
+        #expect(f.pane.currentPath == "/sub")
+        // A remote file is revealed in its folder.
+        await f.pane.goToPath("/a.txt")
+        #expect(f.pane.currentPath == "/")
+        #expect(f.pane.selection == ["/a.txt"])
+        await f.server.stop()
+    }
+
+    @Test func revealCurrentDirectoryOpensLocalPathInFinder() async throws {
+        let f = try await makeFixture()
+        await f.pane.open(source: .local, path: f.root.path)
+        f.pane.revealCurrentDirectoryInFinder()
+        #expect(f.opened.revealed == [f.root.path])
+        await f.server.stop()
+    }
+
+    @Test func revealCurrentDirectoryIsNoOpForRemoteSource() async throws {
+        let f = try await makeFixture()
+        await f.pane.open(source: .favorite(f.favorite.id), path: nil)
+        f.pane.revealCurrentDirectoryInFinder()
+        #expect(f.opened.revealed.isEmpty)
         await f.server.stop()
     }
 

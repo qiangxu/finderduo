@@ -156,6 +156,59 @@ public final class PaneViewModel: ObservableObject {
         return FileManager.default.fileExists(atPath: url.path) ? url : nil
     }
 
+    /// Jumps the pane to a typed path, resolved against this pane's current
+    /// source (a remote pane takes a remote path, a local pane a local one). A
+    /// directory is opened; a file is revealed — its folder opens and the file
+    /// is selected (Finder's ⌘⇧G behavior). A relative path is taken under the
+    /// current directory. An unknown path leaves the pane put and sets an error.
+    public func goToPath(_ rawPath: String) async {
+        guard let fs = fileSource else { return }
+        let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        var path = trimmed.hasPrefix("/") ? trimmed : RemotePath.join(currentPath, trimmed)
+        while path.count > 1 && path.hasSuffix("/") { path.removeLast() }
+        let parent = RemotePath.parent(path)
+        // A path that is its own parent (root) can only be a directory.
+        guard parent != path else { await navigate(to: path); return }
+        // Classify via the parent listing rather than listing `path` itself: a
+        // source's answer to listing a *file* varies (some SFTP servers don't
+        // error), but `resolvedIsDirectory` is computed consistently for both
+        // local and remote, and the listing is reused to reveal a file with no
+        // extra round trip.
+        generation += 1
+        let myGeneration = generation
+        let listing: [RemoteEntry]
+        do {
+            listing = try await fs.list(parent)
+        } catch {
+            guard myGeneration == generation else { return }
+            // Parent unreadable; fall back to treating `path` as a directory.
+            await navigate(to: path)
+            return
+        }
+        guard myGeneration == generation else { return }
+        guard let entry = listing.first(where: { $0.path == path }) else {
+            errorMessage = "找不到：\(path)"
+            return
+        }
+        if entry.resolvedIsDirectory {
+            await navigate(to: path)
+        } else {
+            currentPath = parent
+            entries = listing
+            selection = [path]
+            errorMessage = nil
+            record(parent)
+        }
+    }
+
+    /// Opens the pane's current directory in the system Finder. Only local
+    /// paths exist in the Mac filesystem, so this is a no-op for a remote source.
+    public func revealCurrentDirectoryInFinder() {
+        guard source == .local else { return }
+        opener.revealInFinder(path: currentPath)
+    }
+
     public func dismissError() {
         errorMessage = nil
     }

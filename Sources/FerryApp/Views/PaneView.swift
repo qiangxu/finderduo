@@ -209,6 +209,15 @@ struct PaneView: View {
                 }
             }
             Spacer(minLength: 0)
+            Button { coordinator.focused = side; coordinator.goToPathPresented = true } label: {
+                Image(systemName: "arrow.right.to.line")
+            }
+            .help("前往路径… (⌘⇧G)")
+            Button { coordinator.focused = side; pane.revealCurrentDirectoryInFinder() } label: {
+                Image(systemName: "arrow.up.forward.app")
+            }
+            .help("在 Finder 中打开当前文件夹")
+            .disabled(pane.source != .local)
             Button { newFolder() } label: { Image(systemName: "folder.badge.plus") }
                 .help("新建文件夹")
             Button { beginRename(pane.selection.first) } label: { Image(systemName: "pencil") }

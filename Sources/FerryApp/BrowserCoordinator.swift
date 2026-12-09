@@ -53,6 +53,9 @@ public final class BrowserCoordinator: ObservableObject {
     public let right: PaneViewModel
     @Published public var focused: PaneSide = .left
     @Published public var lastError: String?
+    /// Drives the "前往路径" prompt (⌘⇧G). The prompt resolves its path in the
+    /// focused pane, so a left/right button flips focus before setting this.
+    @Published public var goToPathPresented = false
     /// Progress of the transfer currently running, or nil when idle. Set while a
     /// copy/move is in flight and cleared when it finishes, so the UI can show a
     /// progress bar during a large transfer and hide it when done.
@@ -106,6 +109,11 @@ public final class BrowserCoordinator: ObservableObject {
 
     public func openInFocusedPane(source: SourceRef, path: String?) async {
         await focusedPane.open(source: source, path: path)
+    }
+
+    /// Jumps the focused pane to a typed path (directory opens, file is revealed).
+    public func goToPathInFocused(_ path: String) async {
+        await focusedPane.goToPath(path)
     }
 
     /// Copies (or moves) `items` into the target pane's directory. `from` names the pane the
