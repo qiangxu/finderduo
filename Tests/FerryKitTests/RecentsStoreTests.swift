@@ -97,6 +97,64 @@ struct RecentsStoreTests {
         #expect(try store.load().isEmpty)
     }
 
+    @Test func upsertIncrementsVisitCountOnRevisit() throws {
+        let store = makeStore()
+        _ = try store.upsert(source: .local, path: "/a", origin: .ferry, now: t(1))
+        let once = try store.load()
+        #expect(once[0].visitCount == 1)
+        let twice = try store.upsert(source: .local, path: "/a", origin: .ferry, now: t(2))
+        #expect(twice[0].visitCount == 2)
+    }
+
+    @Test func setPinnedPreservesVisitCount() throws {
+        let store = makeStore()
+        _ = try store.upsert(source: .local, path: "/a", origin: .ferry, now: t(1))
+        let r = try store.upsert(source: .local, path: "/a", origin: .ferry, now: t(2))
+        let pinned = try store.setPinned(r[0].id, true)
+        #expect(pinned.first { $0.id == r[0].id }?.visitCount == 2)
+    }
+
+    @Test func legacyEntryWithoutVisitCountDecodesAsOne() throws {
+        // A recents.json written before visit counting has no `visitCount` key.
+        let e = RecentEntry(source: .local, path: "/a", displayName: "a",
+                            lastVisited: t(1), origin: .finder, visitCount: 5)
+        let data = try JSONEncoder().encode([e])
+        var arr = try JSONSerialization.jsonObject(with: data) as! [[String: Any]]
+        arr[0].removeValue(forKey: "visitCount")
+        let stripped = try JSONSerialization.data(withJSONObject: arr)
+        let decoded = try JSONDecoder().decode([RecentEntry].self, from: stripped)
+        #expect(decoded[0].visitCount == 1)
+    }
+
+    @Test func frecencyPrefersRecentOverStaleFrequent() {
+        let now = t(100 * 86_400)
+        let stale = RecentEntry(source: .local, path: "/stale", displayName: "s",
+                                lastVisited: now.addingTimeInterval(-30 * 86_400),
+                                origin: .ferry, visitCount: 10)
+        let fresh = RecentEntry(source: .local, path: "/fresh", displayName: "f",
+                                lastVisited: now, origin: .ferry, visitCount: 2)
+        let top = RecentsStore.topByFrecency([stale, fresh], now: now, limit: 2)
+        #expect(top.first?.path == "/fresh")
+    }
+
+    @Test func frecencyPrefersFrequentWhenEquallyRecent() {
+        let now = t(100 * 86_400)
+        let a = RecentEntry(source: .local, path: "/a", displayName: "a",
+                            lastVisited: now, origin: .ferry, visitCount: 1)
+        let b = RecentEntry(source: .local, path: "/b", displayName: "b",
+                            lastVisited: now, origin: .ferry, visitCount: 9)
+        #expect(RecentsStore.topByFrecency([a, b], now: now, limit: 1).first?.path == "/b")
+    }
+
+    @Test func topByFrecencyRespectsLimit() {
+        let now = t(0)
+        let entries = (0..<20).map {
+            RecentEntry(source: .local, path: "/d\($0)", displayName: "d",
+                        lastVisited: now, origin: .ferry, visitCount: $0 + 1)
+        }
+        #expect(RecentsStore.topByFrecency(entries, now: now, limit: 8).count == 8)
+    }
+
     @Test func migratePinsCreatesPinnedEntriesForBookmarks() throws {
         let store = makeStore()
         let fav = Favorite(id: UUID(), name: "box", host: "h", username: "u", auth: .password,

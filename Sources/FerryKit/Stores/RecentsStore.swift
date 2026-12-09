@@ -48,6 +48,7 @@ public struct RecentsStore {
         var entries = try load()
         if let i = entries.firstIndex(where: { $0.source == source && $0.path == path }) {
             entries[i].lastVisited = now
+            entries[i].visitCount += 1
         } else {
             entries.append(RecentEntry(source: source, path: path,
                                        displayName: Self.displayName(for: path),
@@ -97,6 +98,32 @@ public struct RecentsStore {
         entries = Self.evict(entries)
         try save(entries)
         return entries
+    }
+
+    // MARK: - Frecency (the "I'm Lucky" ranking)
+
+    /// Days over which one visit's weight halves in the frecency score.
+    public static let frecencyHalfLifeDays: Double = 7
+
+    /// Frecency: visit count weighted down by age, so a folder opened often AND
+    /// recently outranks one opened once today or many times long ago. A visit's
+    /// contribution halves every `halfLifeDays`.
+    public static func frecencyScore(visitCount: Int, lastVisited: Date, now: Date,
+                                     halfLifeDays: Double = frecencyHalfLifeDays) -> Double {
+        let ageDays = max(0, now.timeIntervalSince(lastVisited)) / 86_400
+        return Double(max(1, visitCount)) * pow(0.5, ageDays / halfLifeDays)
+    }
+
+    /// The `limit` highest-frecency entries, most useful first, ties broken by
+    /// most recently visited. Caller pre-filters (e.g. drops pinned entries).
+    public static func topByFrecency(_ entries: [RecentEntry], now: Date, limit: Int,
+                                     halfLifeDays: Double = frecencyHalfLifeDays) -> [RecentEntry] {
+        entries
+            .map { ($0, frecencyScore(visitCount: $0.visitCount, lastVisited: $0.lastVisited,
+                                      now: now, halfLifeDays: halfLifeDays)) }
+            .sorted { $0.1 != $1.1 ? $0.1 > $1.1 : $0.0.lastVisited > $1.0.lastVisited }
+            .prefix(max(0, limit))
+            .map(\.0)
     }
 
     private static func displayName(for path: String) -> String {

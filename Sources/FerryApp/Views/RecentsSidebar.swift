@@ -32,6 +32,11 @@ struct RecentsSidebar: View {
     @Binding var showConnect: Bool
     @Binding var editing: Favorite?
 
+    /// Most entries the merged "I'm Lucky" list shows per source — kept short on
+    /// purpose, so the sidebar surfaces the few folders that actually matter
+    /// rather than a long scroll of everything ever visited.
+    private static let luckyLimit = 8
+
     @State private var entries: [RecentEntry] = []
     @State private var renameTarget: RecentRenameTarget?
     @State private var renameText: String = ""
@@ -94,10 +99,15 @@ struct RecentsSidebar: View {
                                color: Color, favorite: Favorite? = nil) -> some View {
         let mine = entries.filter { $0.source == source }
         let pinned = mine.filter(\.pinned).sorted { $0.lastVisited > $1.lastVisited }
-        let finderRecents = source == .local
-            ? mine.filter { !$0.pinned && $0.origin == .finder }.sorted { $0.lastVisited > $1.lastVisited } : []
-        let ferryRecents = mine.filter { !$0.pinned && $0.origin == .ferry }
-            .sorted { $0.lastVisited > $1.lastVisited }
+        let current = source == .local ? finder.currentPath : nil
+        // One merged shortlist in place of the old separate Finder / Ferry recent
+        // lists: Finder-visited and Ferry-visited dirs already dedup to one entry
+        // per path, so rank them together by frecency (how often × how recently)
+        // and keep only the top few. Pinned rows and the live Finder-current row
+        // are shown above, so exclude them here to avoid a duplicate.
+        let lucky = RecentsStore.topByFrecency(
+            mine.filter { !$0.pinned && $0.path != current },
+            now: Date(), limit: Self.luckyLimit)
 
         Section {
             if !pinned.isEmpty {
@@ -108,13 +118,9 @@ struct RecentsSidebar: View {
                 subheader("⟳ Finder 当前")
                 dirRow(name: RecentsSidebar.name(of: cur), path: cur, source: source, pinned: false, entry: nil)
             }
-            if !finderRecents.isEmpty {
-                subheader("Finder 最近")
-                ForEach(finderRecents) { entryRow($0) }
-            }
-            if !ferryRecents.isEmpty {
-                subheader("最近访问")
-                ForEach(ferryRecents) { entryRow($0) }
+            if !lucky.isEmpty {
+                subheader("I'm Lucky")
+                ForEach(lucky) { entryRow($0) }
             }
         } header: {
             sourceHeader(source, title: title, subtitle: subtitle, color: color, favorite: favorite)
